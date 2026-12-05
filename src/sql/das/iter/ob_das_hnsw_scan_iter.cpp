@@ -3169,8 +3169,23 @@ int ObDASHNSWScanIter::set_vector_query_condition(ObVectorQueryConditions &query
 
     uint64_t ob_hnsw_ef_search = 0;
     if (OB_FAIL(get_ob_hnsw_ef_search(ob_hnsw_ef_search))) {
-    } else if (OB_FALSE_IT(query_cond.ef_search_ = ob_hnsw_ef_search)) {
     } else {
+      // The broad-filter crossover can take a query that previously used
+      // exact candidates onto HNSW. Give those adaptive scans extra graph
+      // budget without changing narrow, explicit query or unfiltered search.
+      constexpr uint64_t ADAPTIVE_WIDE_DENSE_MIN_EF = 1024;
+      const double filter_rows = adaptive_ctx_.selectivity_ * adaptive_ctx_.row_count_;
+      if (is_adaptive_filter() && is_iter_filter()
+          && dim_ >= 64 && !is_hybrid_ && extra_column_count_ == 0
+          && vec_aux_ctdef_->relevance_col_cnt_ == 0
+          && search_param_.type_ == ObVectorIndexAlgorithmType::VIAT_HNSW
+          && !vec_aux_ctdef_->vec_query_param_.is_set_ef_search_
+          && adaptive_ctx_.is_primary_index_ && adaptive_ctx_.selectivity_ >= 0.25
+          && filter_rows >= 4096
+          && filter_rows <= ObVecIdxExtraInfo::MAX_HNSW_BRUTE_FORCE_SIZE) {
+        ob_hnsw_ef_search = OB_MAX(ob_hnsw_ef_search, ADAPTIVE_WIDE_DENSE_MIN_EF);
+      }
+      query_cond.ef_search_ = ob_hnsw_ef_search;
       uint64_t real_limit = limit_param_.limit_ + limit_param_.offset_;
       uint64_t n_candidate = real_limit;
       // if selectivity_ == 1 means there is no filter
