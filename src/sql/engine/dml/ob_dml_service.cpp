@@ -15,7 +15,7 @@
  */
 
 #define USING_LOG_PREFIX SQL_ENG
-#include "config_bridge.h"
+#include "rust/config.h"
 #include "sql/engine/dml/ob_dml_service.h"
 #include "sql/engine/expr/ob_datum_cast.h"
 #include "share/rc/ob_server_runtime.h"
@@ -32,8 +32,12 @@
 #include "sql/engine/expr/ob_expr_lob_utils.h"
 #include "share/geo/ob_geo_utils.h"
 #include "sql/engine/ob_batch_rows.h"
-#include "sql/engine/ob_physical_plan.h"
 #include "query/vector/ob_vector_index_util.h"
+#include "share/schema/ob_ai_column_schema.h"
+#include "share/inner_table/ob_inner_table_schema_constants.h"
+#include "sql/engine/expr/ob_expr_uuid.h"
+#include <algorithm>
+#include "sql/engine/ob_physical_plan.h"
 namespace oceanbase
 {
 using namespace common;
@@ -41,6 +45,557 @@ using namespace share;
 using namespace transaction;
 namespace sql
 {
+
+namespace
+{
+
+static const char *AI_TASK_TABLE_ID = "table_id";
+static const char *AI_TASK_COLUMN_ID = "column_id";
+static const char *AI_TASK_REQUEST_ID = "request_id";
+static const char *AI_TASK_ROWKEY_PREDICATE = "rowkey_predicate";
+static const char *AI_TASK_SPEC_VERSION = "spec_version";
+static const char *AI_TASK_STATE = "state";
+static const char *AI_TASK_RETRY_COUNT = "retry_count";
+static const char *AI_TASK_ELIGIBLE_TS = "eligible_ts";
+static const char *AI_TASK_LEASE_TOKEN = "lease_token";
+static const char *AI_TASK_LAST_ERROR_CODE = "last_error_code";
+static const char *AI_TASK_LAST_ERROR_MESSAGE = "last_error_message";
+static const char *AI_TASK_GMT_CREATE = "gmt_create";
+static const char *AI_TASK_GMT_MODIFIED = "gmt_modified";
+static const int64_t AI_TASK_MAX_ROWKEY_PREDICATE_BYTES = 64 * 1024;
+
+struct ObAIColumnDMLBatch
+{
+  ObAIColumnDMLBatch()
+      : allocator_("AIColDMLBatch"),
+        delete_sql_(NULL),
+        delete_sql_len_(0),
+        delete_sql_pos_(0),
+        delete_count_(0),
+        task_put_sql_(NULL),
+        task_put_sql_len_(0),
+        task_put_sql_pos_(0),
+        task_count_(0)
+  {}
+  ObArenaAllocator allocator_;
+  char *delete_sql_;
+  int64_t delete_sql_len_;
+  int64_t delete_sql_pos_;
+  int64_t delete_count_;
+  char *task_put_sql_;
+  int64_t task_put_sql_len_;
+  int64_t task_put_sql_pos_;
+  int64_t task_count_;
+};
+
+int append_ai_identifier(char *&buf,
+                         int64_t &buf_len,
+                         int64_t &pos,
+                         ObIAllocator &alloc,
+                         const ObString &identifier)
+{
+  int ret = OB_SUCCESS;
+  if (OB_FAIL(databuff_printf(buf, buf_len, pos, alloc, "`"))) {
+    LOG_WARN("failed to append identifier prefix", K(ret));
+  }
+  for (int64_t i = 0; OB_SUCC(ret) && i < identifier.length(); ++i) {
+    if ('`' == identifier.ptr()[i]
+        && OB_FAIL(databuff_printf(buf, buf_len, pos, alloc, "``"))) {
+      LOG_WARN("failed to escape identifier", K(ret), K(identifier));
+    } else if ('`' != identifier.ptr()[i]
+               && OB_FAIL(databuff_printf(buf, buf_len, pos, alloc, "%c",
+                                          identifier.ptr()[i]))) {
+      LOG_WARN("failed to append identifier", K(ret), K(identifier));
+    }
+  }
+  if (OB_SUCC(ret)
+      && OB_FAIL(databuff_printf(buf, buf_len, pos, alloc, "`"))) {
+    LOG_WARN("failed to append identifier suffix", K(ret));
+  }
+  return ret;
+}
+
+int append_ai_qualified_table(char *&buf,
+                              int64_t &buf_len,
+                              int64_t &pos,
+                              ObIAllocator &alloc,
+                              const ObString &database_name,
+                              const ObString &table_name)
+{
+  int ret = OB_SUCCESS;
+  if (OB_FAIL(append_ai_identifier(buf, buf_len, pos, alloc, database_name))) {
+    LOG_WARN("failed to append database name", K(ret), K(database_name));
+  } else if (OB_FAIL(databuff_printf(buf, buf_len, pos, alloc, "."))) {
+    LOG_WARN("failed to append qualified-name delimiter", K(ret));
+  } else if (OB_FAIL(append_ai_identifier(buf, buf_len, pos, alloc, table_name))) {
+    LOG_WARN("failed to append table name", K(ret), K(table_name));
+  }
+  return ret;
+}
+
+int append_ai_task_table(char *&buf,
+                         int64_t &buf_len,
+                         int64_t &pos,
+                         ObIAllocator &alloc)
+{
+  return append_ai_qualified_table(
+      buf, buf_len, pos, alloc,
+      ObString::make_string(OB_SYS_DATABASE_NAME),
+      ObString::make_string(OB_ALL_AI_COLUMN_TASK_TNAME));
+}
+
+int append_ai_hex_literal(char *&buf,
+                          int64_t &buf_len,
+                          int64_t &pos,
+                          ObIAllocator &alloc,
+                          const char *data,
+                          const int64_t data_len)
+{
+  int ret = OB_SUCCESS;
+  if (data_len < 0 || (data_len > 0 && OB_ISNULL(data))) {
+    ret = OB_INVALID_ARGUMENT;
+  } else if (OB_FAIL(databuff_printf(buf, buf_len, pos, alloc, "X'"))) {
+    LOG_WARN("failed to append AI hex literal prefix", K(ret));
+  }
+  for (int64_t i = 0; OB_SUCC(ret) && i < data_len; ++i) {
+    if (OB_FAIL(databuff_printf(buf, buf_len, pos, alloc, "%02X",
+                               static_cast<unsigned char>(data[i])))) {
+      LOG_WARN("failed to append AI hex literal", K(ret), K(i), K(data_len));
+    }
+  }
+  if (OB_SUCC(ret)
+      && OB_FAIL(databuff_printf(buf, buf_len, pos, alloc, "'"))) {
+    LOG_WARN("failed to append AI hex literal suffix", K(ret));
+  }
+  return ret;
+}
+
+int find_ai_row_expr(const ObDMLBaseCtDef &dml_ctdef,
+                     const ObExprPtrIArray &row,
+                     const uint64_t column_id,
+                     ObExpr *&expr)
+{
+  int ret = OB_SUCCESS;
+  expr = NULL;
+  for (int64_t i = 0; OB_ISNULL(expr) && i < dml_ctdef.column_ids_.count(); ++i) {
+    if (column_id == dml_ctdef.column_ids_.at(i)) {
+      if (i >= row.count()) {
+        ret = OB_ERR_UNEXPECTED;
+        LOG_WARN("AI row projector is out of range", K(ret), K(i),
+                 K(row.count()), K(column_id));
+      } else {
+        expr = row.at(i);
+      }
+    }
+  }
+  if (OB_SUCC(ret) && OB_ISNULL(expr)) {
+    ret = OB_ERR_UNEXPECTED;
+    LOG_WARN("AI maintenance row does not contain required column", K(ret),
+             K(column_id), K(dml_ctdef.column_ids_));
+  }
+  return ret;
+}
+
+int append_ai_column_literal(ObEvalCtx &eval_ctx,
+                             const ObDMLBaseCtDef &dml_ctdef,
+                             const ObExprPtrIArray &row,
+                             const uint64_t column_id,
+                             char *&buf,
+                             int64_t &buf_len,
+                             int64_t &pos,
+                             ObIAllocator &alloc,
+                             const ObObjPrintParams &print_params)
+{
+  int ret = OB_SUCCESS;
+  ObExpr *expr = NULL;
+  ObDatum *datum = NULL;
+  ObObj value;
+  if (OB_FAIL(find_ai_row_expr(dml_ctdef, row, column_id, expr))) {
+    LOG_WARN("failed to find AI maintenance row expression", K(ret), K(column_id));
+  } else if (OB_ISNULL(expr)) {
+    ret = OB_ERR_UNEXPECTED;
+  } else if (OB_FAIL(expr->eval(eval_ctx, datum))) {
+    LOG_WARN("failed to evaluate AI maintenance row expression", K(ret),
+             K(column_id));
+  } else if (OB_ISNULL(datum) || datum->is_null()) {
+    ret = OB_ERR_NULL_VALUE;
+    LOG_WARN("AI task rowkey cannot be null", K(ret), K(column_id));
+  } else if (OB_FAIL(datum->to_obj(value, expr->obj_meta_))) {
+    LOG_WARN("failed to convert AI rowkey datum", K(ret), K(column_id));
+  } else if (OB_FAIL(value.print_sql_literal(buf, buf_len, pos, alloc,
+                                             print_params))) {
+    LOG_WARN("failed to print AI rowkey literal", K(ret), K(column_id));
+  }
+  return ret;
+}
+
+int append_ai_nullable_column_literal(ObEvalCtx &eval_ctx,
+                                      const ObDMLBaseCtDef &dml_ctdef,
+                                      const ObExprPtrIArray &row,
+                                      const uint64_t column_id,
+                                      char *&buf,
+                                      int64_t &buf_len,
+                                      int64_t &pos,
+                                      ObIAllocator &alloc,
+                                      const ObObjPrintParams &print_params,
+                                      bool &is_null)
+{
+  int ret = OB_SUCCESS;
+  ObExpr *expr = NULL;
+  ObDatum *datum = NULL;
+  ObObj value;
+  is_null = false;
+  if (OB_FAIL(find_ai_row_expr(dml_ctdef, row, column_id, expr))) {
+    LOG_WARN("failed to find nullable AI maintenance expression", K(ret),
+             K(column_id));
+  } else if (OB_ISNULL(expr)) {
+    ret = OB_ERR_UNEXPECTED;
+  } else if (OB_FAIL(expr->eval(eval_ctx, datum))) {
+    LOG_WARN("failed to evaluate nullable AI maintenance expression", K(ret),
+             K(column_id));
+  } else if (OB_ISNULL(datum) || datum->is_null()) {
+    is_null = true;
+  } else if (OB_FAIL(datum->to_obj(value, expr->obj_meta_))) {
+    LOG_WARN("failed to convert nullable AI maintenance datum", K(ret),
+             K(column_id));
+  } else if (OB_FAIL(value.print_sql_literal(buf, buf_len, pos, alloc,
+                                             print_params))) {
+    LOG_WARN("failed to print nullable AI maintenance literal", K(ret),
+             K(column_id));
+  }
+  return ret;
+}
+
+int append_ai_rowkey_predicate(ObTableModifyOp &op,
+                               const ObTableSchema &table_schema,
+                               const ObDMLBaseCtDef &dml_ctdef,
+                               const ObExprPtrIArray &row,
+                               char *&buf,
+                               int64_t &buf_len,
+                               int64_t &pos,
+                               ObIAllocator &alloc)
+{
+  int ret = OB_SUCCESS;
+  ObArray<uint64_t> rowkey_ids;
+  if (OB_FAIL(table_schema.get_rowkey_info().get_column_ids(rowkey_ids))) {
+    LOG_WARN("failed to get AI base rowkey predicate", K(ret),
+             K(table_schema.get_table_id()));
+  }
+  for (int64_t i = 0; OB_SUCC(ret) && i < rowkey_ids.count(); ++i) {
+    const ObColumnSchemaV2 *column = table_schema.get_column_schema(rowkey_ids.at(i));
+    if (OB_ISNULL(column)) {
+      ret = OB_ERR_UNEXPECTED;
+      LOG_WARN("AI base rowkey column is missing", K(ret), K(i), K(rowkey_ids.at(i)));
+    } else if (i > 0
+               && OB_FAIL(databuff_printf(buf, buf_len, pos, alloc, " AND "))) {
+      LOG_WARN("failed to append rowkey predicate delimiter", K(ret));
+    } else if (OB_FAIL(append_ai_identifier(buf, buf_len, pos, alloc,
+                                            column->get_column_name_str()))) {
+      LOG_WARN("failed to append rowkey predicate column", K(ret), KPC(column));
+    } else if (OB_FAIL(databuff_printf(buf, buf_len, pos, alloc, " = "))) {
+      LOG_WARN("failed to append rowkey predicate operator", K(ret));
+    } else if (OB_FAIL(append_ai_column_literal(op.get_eval_ctx(), dml_ctdef,
+                                                row, rowkey_ids.at(i), buf,
+                                                buf_len, pos, alloc,
+                                                op.get_obj_print_params()))) {
+      LOG_WARN("failed to append AI rowkey predicate value", K(ret), K(i),
+               K(rowkey_ids.at(i)));
+    }
+  }
+  return ret;
+}
+
+bool is_ai_column_assigned(const ObUpdCtDef &upd_ctdef, const uint64_t column_id)
+{
+  bool assigned = false;
+  for (int64_t i = 0; !assigned && i < upd_ctdef.assign_columns_.count(); ++i) {
+    const uint64_t projector_index = upd_ctdef.assign_columns_.at(i).projector_index_;
+    assigned = projector_index < static_cast<uint64_t>(upd_ctdef.column_ids_.count())
+        && column_id == upd_ctdef.column_ids_.at(projector_index);
+  }
+  return assigned;
+}
+
+int generate_ai_request_id(char (&request_hex)[33])
+{
+  int ret = OB_SUCCESS;
+  char uuid[UuidCommon::LENGTH_UUID + 1] = {'\0'};
+  int64_t hex_pos = 0;
+  if (OB_FAIL(ObExprUuid::gen_server_uuid(uuid, UuidCommon::LENGTH_UUID))) {
+    LOG_WARN("failed to generate AI request UUID", K(ret));
+  } else {
+    for (int64_t i = 0; i < UuidCommon::LENGTH_UUID; ++i) {
+      if ('-' != uuid[i]) {
+        if (hex_pos >= 32) {
+          ret = OB_ERR_UNEXPECTED;
+          break;
+        }
+        request_hex[hex_pos++] = uuid[i];
+      }
+    }
+    if (OB_SUCC(ret) && 32 != hex_pos) {
+      ret = OB_ERR_UNEXPECTED;
+      LOG_WARN("generated AI request UUID has unexpected length", K(ret), K(hex_pos));
+    } else if (OB_SUCC(ret)) {
+      request_hex[hex_pos] = '\0';
+    }
+  }
+  return ret;
+}
+
+int ai_hex_digit_to_value(const char digit, uint8_t &value)
+{
+  int ret = OB_SUCCESS;
+  if (digit >= '0' && digit <= '9') {
+    value = static_cast<uint8_t>(digit - '0');
+  } else if (digit >= 'a' && digit <= 'f') {
+    value = static_cast<uint8_t>(digit - 'a' + 10);
+  } else if (digit >= 'A' && digit <= 'F') {
+    value = static_cast<uint8_t>(digit - 'A' + 10);
+  } else {
+    ret = OB_INVALID_ARGUMENT;
+  }
+  return ret;
+}
+
+int set_ai_row_datum(ObEvalCtx &eval_ctx,
+                     const ObDMLBaseCtDef &dml_ctdef,
+                     const ObExprPtrIArray &row,
+                     const uint64_t column_id,
+                     const ObAIColumnValueState state,
+                     const int64_t spec_version,
+                     const char *request_hex,
+                     const bool set_null,
+                     const bool set_state,
+                     const bool set_spec,
+                     const bool set_request)
+{
+  int ret = OB_SUCCESS;
+  ObExpr *expr = NULL;
+  if (OB_FAIL(find_ai_row_expr(dml_ctdef, row, column_id, expr))) {
+    LOG_WARN("failed to find AI row datum", K(ret), K(column_id));
+  } else if (OB_ISNULL(expr)) {
+    ret = OB_ERR_UNEXPECTED;
+  } else {
+    ObDatum &datum = expr->locate_datum_for_write(eval_ctx);
+    if (set_null) {
+      datum.set_null();
+    } else if (set_state) {
+      datum.set_int(static_cast<int64_t>(state));
+    } else if (set_spec) {
+      datum.set_uint(static_cast<uint64_t>(spec_version));
+    } else if (set_request) {
+      static const int64_t REQUEST_BINARY_LEN = 16;
+      char *request = expr->get_str_res_mem(eval_ctx, REQUEST_BINARY_LEN);
+      if (OB_ISNULL(request) || OB_ISNULL(request_hex)) {
+        ret = OB_ALLOCATE_MEMORY_FAILED;
+        LOG_WARN("failed to allocate AI request datum", K(ret), KP(request));
+      }
+      for (int64_t i = 0; OB_SUCC(ret) && i < REQUEST_BINARY_LEN; ++i) {
+        uint8_t high = 0;
+        uint8_t low = 0;
+        if (OB_FAIL(ai_hex_digit_to_value(request_hex[i * 2], high))
+            || OB_FAIL(ai_hex_digit_to_value(request_hex[i * 2 + 1], low))) {
+          LOG_WARN("invalid AI request hex", K(ret), K(i));
+        } else {
+          request[i] = static_cast<char>((high << 4) | low);
+        }
+      }
+      if (OB_SUCC(ret)) {
+        datum.set_string(ObString(REQUEST_BINARY_LEN, request));
+      }
+    } else {
+      ret = OB_INVALID_ARGUMENT;
+      LOG_WARN("invalid AI datum operation", K(ret), K(column_id));
+    }
+    if (OB_SUCC(ret)) {
+      expr->get_eval_info(eval_ctx).evaluated_ = true;
+    }
+  }
+  return ret;
+}
+
+int prepare_ai_column_row(ObTableModifyOp &op,
+                          const ObDMLBaseCtDef &dml_ctdef,
+                          const bool is_insert)
+{
+  int ret = OB_SUCCESS;
+  ObSchemaGetterGuard *schema_guard = OB_ISNULL(op.get_exec_ctx().get_sql_ctx())
+      ? NULL : op.get_exec_ctx().get_sql_ctx()->schema_guard_;
+  ObSQLSessionInfo *session = op.get_exec_ctx().get_my_session();
+  const ObTableSchema *table_schema = NULL;
+  const ObExprPtrIArray &new_row = dml_ctdef.new_row_;
+  ObSEArray<const ObAIColumnSchema *, 4> affected_ai_columns;
+  char request_hex[33] = {'\0'};
+  if (!op.need_ai_column_process(dml_ctdef)) {
+    // Ordinary DML and worker-owned result publication need no invalidation.
+    return OB_SUCCESS;
+  } else if (OB_ISNULL(schema_guard) || OB_ISNULL(session)) {
+    ret = OB_ERR_UNEXPECTED;
+    LOG_WARN("AI DML schema guard or session is null", K(ret),
+             KP(schema_guard), KP(session));
+  } else if (OB_FAIL(schema_guard->get_table_schema(
+                 dml_ctdef.das_base_ctdef_.index_tid_, table_schema))) {
+    LOG_WARN("failed to get AI DML table schema", K(ret),
+             K(dml_ctdef.das_base_ctdef_.index_tid_));
+  } else if (OB_ISNULL(table_schema)) {
+    ret = OB_ERR_UNEXPECTED;
+    LOG_WARN("AI DML table schema is null", K(ret));
+  }
+
+  for (int64_t i = 0; OB_SUCC(ret)
+          && i < table_schema->get_ai_column_schema_count(); ++i) {
+    const ObAIColumnSchema *ai_schema = table_schema->get_ai_column_schema_by_idx(i);
+    bool affected = is_insert;
+    if (OB_ISNULL(ai_schema)) {
+      ret = OB_ERR_UNEXPECTED;
+      LOG_WARN("AI DML column schema is null", K(ret), K(i));
+    } else if (!is_insert) {
+      const ObUpdCtDef &upd_ctdef = static_cast<const ObUpdCtDef &>(dml_ctdef);
+      // The resolver adds the AI value column as an implicit assignment only
+      // when this derivation is invalidated.  This avoids re-deriving the same
+      // dependency decision independently in the execution engine.
+      affected = is_ai_column_assigned(upd_ctdef, ai_schema->get_column_id());
+    }
+    if (OB_SUCC(ret)
+        && OB_INVALID_ID != session->get_ai_column_backfill_column_id()
+        && ai_schema->get_column_id()
+               != session->get_ai_column_backfill_column_id()) {
+      affected = false;
+    }
+    if (OB_SUCC(ret) && affected
+        && OB_FAIL(affected_ai_columns.push_back(ai_schema))) {
+      LOG_WARN("failed to collect AI DML column", K(ret), K(i));
+    }
+  }
+
+  if (OB_SUCC(ret) && !affected_ai_columns.empty()
+      && OB_FAIL(generate_ai_request_id(request_hex))) {
+    LOG_WARN("failed to generate row-level AI request id", K(ret));
+  }
+  for (int64_t i = 0; OB_SUCC(ret) && i < affected_ai_columns.count(); ++i) {
+    const ObAIColumnSchema &ai_schema = *affected_ai_columns.at(i);
+    if (OB_FAIL(set_ai_row_datum(op.get_eval_ctx(), dml_ctdef, new_row,
+                                 ai_schema.get_column_id(),
+                                 AI_COLUMN_VALUE_STATE_PENDING,
+                                 ai_schema.get_spec_version(), request_hex,
+                                 true, false, false, false))) {
+      LOG_WARN("failed to clear AI result in original DML", K(ret), K(i));
+    } else if (OB_FAIL(set_ai_row_datum(
+                   op.get_eval_ctx(), dml_ctdef, new_row,
+                   ai_schema.get_state_column_id(),
+                   AI_COLUMN_VALUE_STATE_PENDING,
+                   ai_schema.get_spec_version(), request_hex,
+                   false, true, false, false))) {
+      LOG_WARN("failed to set AI pending state in original DML", K(ret), K(i));
+    } else if (OB_FAIL(set_ai_row_datum(
+                   op.get_eval_ctx(), dml_ctdef, new_row,
+                   ai_schema.get_request_column_id(),
+                   AI_COLUMN_VALUE_STATE_PENDING,
+                   ai_schema.get_spec_version(), request_hex,
+                   false, false, false, true))) {
+      LOG_WARN("failed to set AI request in original DML", K(ret), K(i));
+    } else if (OB_FAIL(set_ai_row_datum(
+                   op.get_eval_ctx(), dml_ctdef, new_row,
+                   ai_schema.get_result_spec_column_id(),
+                   AI_COLUMN_VALUE_STATE_PENDING,
+                   ai_schema.get_spec_version(), request_hex,
+                   false, false, true, false))) {
+      LOG_WARN("failed to set AI spec in original DML", K(ret), K(i));
+    }
+  }
+  return ret;
+}
+
+int ai_request_datum_to_hex(const ObDatum &datum, char (&request_hex)[33])
+{
+  int ret = OB_SUCCESS;
+  static const char HEX[] = "0123456789ABCDEF";
+  if (datum.is_null() || 16 != datum.len_) {
+    ret = OB_ERR_UNEXPECTED;
+    LOG_WARN("AI request datum is invalid", K(ret), K(datum));
+  } else {
+    const ObString request_string = datum.get_string();
+    const unsigned char *request = reinterpret_cast<const unsigned char *>(
+        request_string.ptr());
+    for (int64_t i = 0; i < 16; ++i) {
+      request_hex[i * 2] = HEX[request[i] >> 4];
+      request_hex[i * 2 + 1] = HEX[request[i] & 0x0F];
+    }
+    request_hex[32] = '\0';
+  }
+  return ret;
+}
+
+int read_ai_request_hex(const ObDMLModifyRowNode &modify_row,
+                        const uint64_t request_column_id,
+                        char (&request_hex)[33])
+{
+  int ret = OB_SUCCESS;
+  const ObDMLBaseCtDef *dml_ctdef = modify_row.dml_ctdef_;
+  ObExpr *request_expr = NULL;
+  const ObChunkDatumStore::StoredRow *stored_row = NULL;
+  int64_t stored_index = -1;
+  if (OB_ISNULL(dml_ctdef)) {
+    ret = OB_INVALID_ARGUMENT;
+    LOG_WARN("AI DML ctdef is null", K(ret));
+  } else if (OB_FAIL(find_ai_row_expr(
+                 *dml_ctdef, dml_ctdef->new_row_, request_column_id,
+                 request_expr))) {
+    LOG_WARN("failed to find AI request expression", K(ret),
+             K(request_column_id));
+  } else if (OB_NOT_NULL(modify_row.new_row_)) {
+    stored_row = modify_row.new_row_;
+    for (int64_t i = 0; stored_index < 0 && i < dml_ctdef->column_ids_.count(); ++i) {
+      if (request_column_id == dml_ctdef->column_ids_.at(i)) {
+        stored_index = i;
+      }
+    }
+  } else if (OB_NOT_NULL(modify_row.full_row_)) {
+    stored_row = modify_row.full_row_;
+    for (int64_t i = 0; stored_index < 0 && i < dml_ctdef->full_row_.count(); ++i) {
+      if (request_expr == dml_ctdef->full_row_.at(i)) {
+        stored_index = i;
+      }
+    }
+  }
+  if (OB_FAIL(ret)) {
+  } else if (OB_ISNULL(stored_row) || stored_index < 0
+             || stored_index >= stored_row->cnt_) {
+    ret = OB_ERR_UNEXPECTED;
+    LOG_WARN("AI request StoredRow position is invalid", K(ret),
+             KP(stored_row), K(stored_index), K(request_column_id));
+  } else if (OB_FAIL(ai_request_datum_to_hex(
+                 stored_row->cells()[stored_index], request_hex))) {
+    LOG_WARN("failed to encode AI request StoredRow datum", K(ret),
+             K(stored_index), K(request_column_id));
+  }
+  return ret;
+}
+
+int execute_ai_maintenance_sql(ObTableModifyOp &op,
+                               const char *sql,
+                               const bool hidden_table,
+                               int64_t &affected_rows)
+{
+  int ret = OB_SUCCESS;
+  ObSQLSessionInfo *session = op.get_exec_ctx().get_my_session();
+  if (OB_ISNULL(session) || OB_ISNULL(sql)) {
+    ret = OB_INVALID_ARGUMENT;
+    LOG_WARN("invalid AI maintenance SQL argument", K(ret), KP(session), KP(sql));
+  } else {
+    const bool old_hidden = session->is_table_name_hidden();
+    session->set_table_name_hidden(hidden_table);
+    ret = op.execute_write(sql, affected_rows);
+    session->set_table_name_hidden(old_hidden);
+    if (OB_FAIL(ret)) {
+      LOG_WARN("failed to execute AI maintenance SQL", K(ret), K(hidden_table), K(sql));
+    }
+  }
+  return ret;
+}
+
+} // namespace
 
 bool ObDMLService::check_cascaded_reference(const ObExpr *expr, const ObExprPtrIArray &row)
 {
@@ -183,11 +738,33 @@ int ObDMLService::check_column_type(const ExprFixedArray &dml_row,
     dml_op.get_exec_ctx().set_cur_column_name(&column_name);
     ObExpr *expr = dml_row.at(column_info.projector_index_);
     ObDatum *datum = nullptr;
+    ObExpr *value_expr = nullptr;
+    bool value_evaluated_before = false;
+    if (T_FUN_COLUMN_CONV == expr->type_ && expr->arg_cnt_ > 4) {
+      value_expr = expr->args_[4];
+      value_evaluated_before = !value_expr->is_batch_result()
+          && value_expr->get_eval_info(dml_op.get_eval_ctx()).evaluated_;
+    }
     if (OB_FAIL(expr->eval(dml_op.get_eval_ctx(), datum))) {
       ret = ObDMLService::log_user_error_inner(ret, row_num, column_name, dml_op.get_exec_ctx(),
                                                expr->datum_meta_.type_);
     } else if (OB_ISNULL(datum)) {
       // impossible
+    } else if (datum->is_null()) {
+      // A NULL assignment has no out-of-range diagnostic.
+    } else if (T_FUN_COLUMN_CONV == expr->type_
+               && ob_is_integer_type(expr->datum_meta_.type_)
+               && OB_NOT_NULL(value_expr)
+               && value_expr->get_eval_info(dml_op.get_eval_ctx()).integer_range_warning_
+               && row_num > 0) {
+      if (T_QUESTIONMARK == value_expr->type_
+          || (value_evaluated_before && T_FUN_SYS_CAST == value_expr->type_)) {
+        // A constant assignment can reuse its converted datum across DML rows.
+        // The question mark never reports while evaluating; the cast reported
+        // only when it actually ran. Publish the retained diagnostic once for
+        // this target column and row, without duplicating a fresh conversion.
+        LOG_USER_WARN(OB_DATA_OUT_OF_RANGE, column_name.length(), column_name.ptr(), row_num);
+      }
     } else if (OB_FAIL(check_geometry_type(dml_op.get_eval_ctx(),
                                            dml_row,
                                            column_info,
@@ -607,8 +1184,12 @@ int ObDMLService::process_insert_row(const ObInsCtDef &ins_ctdef,
     ObEvalCtx &eval_ctx = dml_op.get_eval_ctx();
     uint64_t ref_table_id = ins_ctdef.das_base_ctdef_.index_tid_;
     ObSQLSessionInfo *my_session = NULL;
+    // Make AI invalidation part of this INSERT before any constraint, trigger,
+    // base-table or related-index processing observes the new row.
+    if (OB_FAIL(prepare_ai_column_row(dml_op, ins_ctdef, true))) {
+      LOG_WARN("failed to prepare AI columns for insert", K(ret));
     //first, check insert value whether matched column type
-    if (OB_FAIL(check_column_type(ins_ctdef.new_row_,
+    } else if (OB_FAIL(check_column_type(ins_ctdef.new_row_,
                                   ins_rtdef.cur_row_num_,
                                   ins_ctdef.column_infos_,
                                   dml_op))) {
@@ -779,8 +1360,10 @@ int ObDMLService::process_update_row(const ObUpdCtDef &upd_ctdef,
     }
     if (OB_SUCC(ret) && !is_skipped) {
       bool is_filtered = false;
+      if (OB_FAIL(prepare_ai_column_row(dml_op, upd_ctdef, false))) {
+        LOG_WARN("failed to prepare AI columns for update", K(ret));
       //first, check assignment column whether matched column type
-      if (OB_FAIL(check_column_type(upd_ctdef.new_row_,
+      } else if (OB_FAIL(check_column_type(upd_ctdef.new_row_,
                                     upd_rtdef.cur_row_num_,
                                     upd_ctdef.assign_columns_,
                                     dml_op))) {
@@ -837,19 +1420,19 @@ int ObDMLService::process_update_row(const ObUpdCtDef &upd_ctdef,
 
 int ObDMLService::insert_row(const ObInsCtDef &ins_ctdef,
                              ObInsRtDef &ins_rtdef,
-                             const ObDASTabletLoc *tablet_loc,
+                             const DASRuntimeTabletAccess *tablet_access,
                              ObDMLRtCtx &dml_rtctx,
                              ObChunkDatumStore::StoredRow *&stored_row)
 {
   int ret = OB_SUCCESS;
   if (OB_FAIL(check_dml_tablet_validity(dml_rtctx,
-                                        *tablet_loc,
+                                        *tablet_access,
                                         ins_ctdef.new_row_,
                                         ins_ctdef,
                                         ins_rtdef))) {
   } else if (OB_FAIL(insert_row(ins_ctdef.das_ctdef_,
                                 ins_rtdef.das_rtdef_,
-                                tablet_loc,
+                                tablet_access,
                                 dml_rtctx,
                                 ins_ctdef.new_row_,
                                 stored_row))) {
@@ -859,7 +1442,7 @@ int ObDMLService::insert_row(const ObInsCtDef &ins_ctdef,
 
 int ObDMLService::insert_row(const ObDASInsCtDef &ins_ctdef,
                              ObDASInsRtDef &ins_rtdef,
-                             const ObDASTabletLoc *tablet_loc,
+                             const DASRuntimeTabletAccess *tablet_access,
                              ObDMLRtCtx &dml_rtctx,
                              const ExprFixedArray &new_row,
                              ObChunkDatumStore::StoredRow *&stored_row)
@@ -867,7 +1450,7 @@ int ObDMLService::insert_row(const ObDASInsCtDef &ins_ctdef,
   int ret = OB_SUCCESS;
   ret = write_row_to_das_op<DAS_OP_TABLE_INSERT>(ins_ctdef,
                                                  ins_rtdef,
-                                                 tablet_loc,
+                                                 tablet_access,
                                                  dml_rtctx,
                                                  new_row,
                                                  nullptr,
@@ -877,19 +1460,19 @@ int ObDMLService::insert_row(const ObDASInsCtDef &ins_ctdef,
 
 int ObDMLService::delete_row(const ObDelCtDef &del_ctdef,
                              ObDelRtDef &del_rtdef,
-                             const ObDASTabletLoc *tablet_loc,
+                             const DASRuntimeTabletAccess *tablet_access,
                              ObDMLRtCtx &dml_rtctx,
                              ObChunkDatumStore::StoredRow *&stored_row)
 {
   int ret = OB_SUCCESS;
   if (OB_FAIL(check_dml_tablet_validity(dml_rtctx,
-                                        *tablet_loc,
+                                        *tablet_access,
                                         del_ctdef.old_row_,
                                         del_ctdef,
                                         del_rtdef))) {
   } else if (OB_FAIL(write_row_to_das_op<DAS_OP_TABLE_DELETE>(del_ctdef.das_ctdef_,
                                                               del_rtdef.das_rtdef_,
-                                                              tablet_loc,
+                                                              tablet_access,
                                                               dml_rtctx,
                                                               del_ctdef.old_row_,
                                                               del_ctdef.trans_info_expr_,
@@ -899,19 +1482,19 @@ int ObDMLService::delete_row(const ObDelCtDef &del_ctdef,
 }
 int ObDMLService::lock_row(const ObLockCtDef &lock_ctdef,
                            ObLockRtDef &lock_rtdef,
-                           const ObDASTabletLoc *tablet_loc,
+                           const DASRuntimeTabletAccess *tablet_access,
                            ObDMLRtCtx &dml_rtctx)
 {
   int ret = OB_SUCCESS;
   ObChunkDatumStore::StoredRow* stored_row = nullptr;
   if (OB_FAIL(check_dml_tablet_validity(dml_rtctx,
-                                        *tablet_loc,
+                                        *tablet_access,
                                         lock_ctdef.old_row_,
                                         lock_ctdef,
                                         lock_rtdef))) {
   } else if (OB_FAIL(write_row_to_das_op<DAS_OP_TABLE_LOCK>(lock_ctdef.das_ctdef_,
                                                 lock_rtdef.das_rtdef_,
-                                                tablet_loc,
+                                                tablet_access,
                                                 dml_rtctx,
                                                 lock_ctdef.old_row_,
                                                 nullptr,
@@ -922,14 +1505,14 @@ int ObDMLService::lock_row(const ObLockCtDef &lock_ctdef,
 
 int ObDMLService::lock_row(const ObDASLockCtDef &dlock_ctdef,
                            ObDASLockRtDef &dlock_rtdef,
-                           const ObDASTabletLoc *tablet_loc,
+                           const DASRuntimeTabletAccess *tablet_access,
                            ObDMLRtCtx &das_rtctx,
                            const ExprFixedArray &old_row)
 {
   ObChunkDatumStore::StoredRow* stored_row = nullptr;
   return write_row_to_das_op<DAS_OP_TABLE_LOCK>(dlock_ctdef,
                                                 dlock_rtdef,
-                                                tablet_loc,
+                                                tablet_access,
                                                 das_rtctx,
                                                 old_row,
                                                 nullptr,
@@ -938,8 +1521,8 @@ int ObDMLService::lock_row(const ObDASLockCtDef &dlock_ctdef,
 
 int ObDMLService::split_upd_to_del_and_ins(const ObUpdCtDef &upd_ctdef,
                                            ObUpdRtDef &upd_rtdef,
-                                           const ObDASTabletLoc *old_tablet_loc,
-                                           const ObDASTabletLoc *new_tablet_loc,
+                                           const DASRuntimeTabletAccess *old_tablet_access,
+                                           const DASRuntimeTabletAccess *new_tablet_access,
                                            ObDMLRtCtx &dml_rtctx,
                                            ObChunkDatumStore::StoredRow *&old_row,
                                            ObChunkDatumStore::StoredRow *&new_row)
@@ -948,7 +1531,7 @@ int ObDMLService::split_upd_to_del_and_ins(const ObUpdCtDef &upd_ctdef,
   if (dml_rtctx.das_ref_.get_parallel_type() == DAS_STREAMING_PARALLEL) {
     dml_rtctx.das_ref_.get_das_parallel_ctx().set_das_parallel_type(DAS_BLOCKING_PARALLEL);
   }
-  if (OB_LIKELY(old_tablet_loc != new_tablet_loc && !upd_ctdef.multi_ctdef_->is_enable_row_movement_)) {
+  if (OB_LIKELY(old_tablet_access != new_tablet_access && !upd_ctdef.multi_ctdef_->is_enable_row_movement_)) {
     ret = OB_ERR_UPD_CAUSE_PART_CHANGE;
   } else if (OB_ISNULL(upd_rtdef.ddel_rtdef_)) {
     if (OB_FAIL(init_das_del_rtdef_for_update(dml_rtctx, upd_ctdef, upd_rtdef))) {
@@ -963,24 +1546,24 @@ int ObDMLService::split_upd_to_del_and_ins(const ObUpdCtDef &upd_ctdef,
     //only when all old rows have been deleted, new rows can be inserted
     if (OB_FAIL(write_row_to_das_op<DAS_OP_TABLE_DELETE>(*upd_ctdef.ddel_ctdef_,
                                                          *upd_rtdef.ddel_rtdef_,
-                                                         old_tablet_loc,
+                                                         old_tablet_access,
                                                          dml_rtctx,
                                                          upd_ctdef.old_row_,
                                                          upd_ctdef.trans_info_expr_,
                                                          old_row))) {
-    } else if (((upd_ctdef.is_table_without_pk_ && old_tablet_loc != new_tablet_loc) || (upd_ctdef.is_vec_hnsw_index_vid_opt_)) &&
+    } else if (((upd_ctdef.is_table_without_pk_ && old_tablet_access != new_tablet_access) || (upd_ctdef.is_vec_hnsw_index_vid_opt_)) &&
         OB_FAIL(set_update_hidden_pk(dml_rtctx.get_eval_ctx(),
                                      upd_ctdef,
-                                     new_tablet_loc->tablet_id_))) {
+                                     new_tablet_access->tablet_id_))) {
     } else if (OB_FAIL(write_row_to_das_op<DAS_OP_TABLE_INSERT>(*upd_ctdef.dins_ctdef_,
                                                                 *upd_rtdef.dins_rtdef_,
-                                                                new_tablet_loc,
+                                                                new_tablet_access,
                                                                 dml_rtctx,
                                                                 upd_ctdef.new_row_,
                                                                 nullptr,
                                                                 new_row))) {
     } else {
-      LOG_DEBUG("update pkey changed", K(ret), KPC(old_tablet_loc), KPC(new_tablet_loc),
+      LOG_DEBUG("update pkey changed", K(ret), KPC(old_tablet_access), KPC(new_tablet_access),
                 "old row", ROWEXPR2STR(dml_rtctx.get_eval_ctx(), upd_ctdef.old_row_),
                 "new row", ROWEXPR2STR(dml_rtctx.get_eval_ctx(), upd_ctdef.new_row_));
     }
@@ -998,8 +1581,8 @@ int ObDMLService::split_upd_to_del_and_ins(const ObUpdCtDef &upd_ctdef,
  **/
 int ObDMLService::update_row(const ObUpdCtDef &upd_ctdef,
                              ObUpdRtDef &upd_rtdef,
-                             const ObDASTabletLoc *old_tablet_loc,
-                             const ObDASTabletLoc *new_tablet_loc,
+                             const DASRuntimeTabletAccess *old_tablet_access,
+                             const DASRuntimeTabletAccess *new_tablet_access,
                              ObDMLRtCtx &dml_rtctx,
                              ObChunkDatumStore::StoredRow *&old_row,
                              ObChunkDatumStore::StoredRow *&new_row,
@@ -1008,12 +1591,12 @@ int ObDMLService::update_row(const ObUpdCtDef &upd_ctdef,
   int ret = OB_SUCCESS;
   ObPhysicalPlanCtx *plan_ctx = GET_PHY_PLAN_CTX(dml_rtctx.get_exec_ctx());
   if (OB_FAIL(check_dml_tablet_validity(dml_rtctx,
-                                        *old_tablet_loc,
+                                        *old_tablet_access,
                                         upd_ctdef.old_row_,
                                         upd_ctdef,
                                         upd_rtdef))) {
   } else if (OB_FAIL(check_dml_tablet_validity(dml_rtctx,
-                                               *new_tablet_loc,
+                                               *new_tablet_access,
                                                upd_ctdef.new_row_,
                                                upd_ctdef,
                                                upd_rtdef))) {
@@ -1030,7 +1613,7 @@ int ObDMLService::update_row(const ObUpdCtDef &upd_ctdef,
     if (OB_SUCC(ret)) {
       if (OB_FAIL(write_row_to_das_op<DAS_OP_TABLE_LOCK>(*upd_ctdef.dlock_ctdef_,
                                                          *upd_rtdef.dlock_rtdef_,
-                                                         old_tablet_loc,
+                                                         old_tablet_access,
                                                          dml_rtctx,
                                                          upd_ctdef.old_row_,
                                                          nullptr,
@@ -1043,51 +1626,51 @@ int ObDMLService::update_row(const ObUpdCtDef &upd_ctdef,
     if (!upd_rtdef.dupd_rtdef_.is_immediate_row_conflict_check_ && !upd_ctdef.dupd_ctdef_.is_ignore_) {
       if (OB_FAIL(split_upd_to_del_and_ins(upd_ctdef,
                                            upd_rtdef,
-                                           old_tablet_loc,
-                                           new_tablet_loc,
+                                           old_tablet_access,
+                                           new_tablet_access,
                                            dml_rtctx,
                                            old_row,
                                            new_row))) {
       }
     } else {
-      if (new_tablet_loc != old_tablet_loc) {
+      if (new_tablet_access != old_tablet_access) {
         if (upd_ctdef.dupd_ctdef_.is_ignore_) {
           ret = OB_NOT_SUPPORTED;
           LOG_USER_ERROR(OB_NOT_SUPPORTED, "Cross-partition update ignore");
         } else if (OB_FAIL(split_upd_to_del_and_ins(upd_ctdef,
                                                     upd_rtdef,
-                                                    old_tablet_loc,
-                                                    new_tablet_loc,
+                                                    old_tablet_access,
+                                                    new_tablet_access,
                                                     dml_rtctx,
                                                     old_row,
                                                     new_row))) {
         }
       } else if (OB_FAIL(write_row_to_das_op<DAS_OP_TABLE_UPDATE>(upd_ctdef.dupd_ctdef_,
                                                                 upd_rtdef.dupd_rtdef_,
-                                                                old_tablet_loc,
+                                                                old_tablet_access,
                                                                 dml_rtctx,
                                                                 upd_ctdef.full_row_,
                                                                 upd_ctdef.trans_info_expr_,
                                                                 full_row))) {
       } else {
-        LOG_DEBUG("update pkey", K(ret), KPC(old_tablet_loc),
+        LOG_DEBUG("update pkey", K(ret), KPC(old_tablet_access),
                   "old row", ROWEXPR2STR(dml_rtctx.get_eval_ctx(), upd_ctdef.old_row_),
                   "new row", ROWEXPR2STR(dml_rtctx.get_eval_ctx(), upd_ctdef.new_row_));
       }
     }
   } else {
     // do update
-    if (new_tablet_loc != old_tablet_loc) {
+    if (new_tablet_access != old_tablet_access) {
       ret = OB_ERR_UNEXPECTED;
     } else if (OB_FAIL(write_row_to_das_op<DAS_OP_TABLE_UPDATE>(upd_ctdef.dupd_ctdef_,
                                                                 upd_rtdef.dupd_rtdef_,
-                                                                old_tablet_loc,
+                                                                old_tablet_access,
                                                                 dml_rtctx,
                                                                 upd_ctdef.full_row_,
                                                                 upd_ctdef.trans_info_expr_,
                                                                 full_row))) {
     } else {
-      LOG_DEBUG("not update pkey", K(ret), KPC(old_tablet_loc),
+      LOG_DEBUG("not update pkey", K(ret), KPC(old_tablet_access),
                 "old row", ROWEXPR2STR(dml_rtctx.get_eval_ctx(), upd_ctdef.old_row_),
                 "new row", ROWEXPR2STR(dml_rtctx.get_eval_ctx(), upd_ctdef.new_row_));
     }
@@ -1097,14 +1680,14 @@ int ObDMLService::update_row(const ObUpdCtDef &upd_ctdef,
 
 int ObDMLService::update_row(const ObDASUpdCtDef &ctdef,
                              ObDASUpdRtDef &rtdef,
-                             const ObDASTabletLoc *tablet_loc,
+                             const DASRuntimeTabletAccess *tablet_access,
                              ObDMLRtCtx &dml_rtctx,
                              const ExprFixedArray &full_row)
 {
   ObChunkDatumStore::StoredRow* stored_row = nullptr;
   return write_row_to_das_op<DAS_OP_TABLE_UPDATE>(ctdef,
                                                   rtdef,
-                                                  tablet_loc,
+                                                  tablet_access,
                                                   dml_rtctx,
                                                   full_row,
                                                   nullptr,
@@ -1113,14 +1696,14 @@ int ObDMLService::update_row(const ObDASUpdCtDef &ctdef,
 
 int ObDMLService::delete_row(const ObDASDelCtDef &das_del_ctdef,
                              ObDASDelRtDef &das_del_rtdef,
-                             const ObDASTabletLoc *tablet_loc,
+                             const DASRuntimeTabletAccess *tablet_access,
                              ObDMLRtCtx &das_rtctx,
                              const ExprFixedArray &old_row,
                              ObChunkDatumStore::StoredRow *&stored_row)
 {
   return write_row_to_das_op<DAS_OP_TABLE_DELETE>(das_del_ctdef,
                                                   das_del_rtdef,
-                                                  tablet_loc,
+                                                  tablet_access,
                                                   das_rtctx,
                                                   old_row,
                                                   nullptr,
@@ -1207,13 +1790,13 @@ void ObDMLService::init_dml_write_flag(const ObDASDMLBaseCtDef &base_ctdef,
 int ObDMLService::init_das_dml_rtdef(ObDMLRtCtx &dml_rtctx,
                                      const ObDASDMLBaseCtDef &das_ctdef,
                                      ObDASDMLBaseRtDef &das_rtdef,
-                                     const ObDASTableLocMeta *loc_meta)
+                                     const DASTableAccessMeta *access_meta)
 {
   int ret = OB_SUCCESS;
   ObPhysicalPlanCtx *plan_ctx = GET_PHY_PLAN_CTX(dml_rtctx.get_exec_ctx());
   ObSQLSessionInfo *my_session = GET_MY_SESSION(dml_rtctx.get_exec_ctx());
   ObDASCtx &das_ctx = dml_rtctx.get_exec_ctx().get_das_ctx();
-  uint64_t table_loc_id = das_ctdef.table_id_;
+  uint64_t table_ref_id = das_ctdef.table_id_;
   uint64_t ref_table_id = das_ctdef.index_tid_;
   das_rtdef.ctdef_ = &das_ctdef;
   das_rtdef.timeout_ts_ = plan_ctx->get_ps_timeout_timestamp();
@@ -1221,12 +1804,12 @@ int ObDMLService::init_das_dml_rtdef(ObDMLRtCtx &dml_rtctx,
   das_rtdef.runtime_schema_version_ = plan_ctx->get_runtime_schema_version();
   das_rtdef.sql_mode_ = my_session->get_sql_mode();
   das_rtdef.is_immediate_row_conflict_check_ =  my_session->enable_immediate_row_conflict_check();
-  if (OB_ISNULL(das_rtdef.table_loc_ = dml_rtctx.op_.get_input()->get_table_loc())) {
-    das_rtdef.table_loc_ = das_ctx.get_table_loc_by_id(table_loc_id, ref_table_id);
-    if (OB_ISNULL(das_rtdef.table_loc_)) {
-      if (OB_ISNULL(loc_meta)) {
+  if (OB_ISNULL(das_rtdef.table_access_ = dml_rtctx.op_.get_input()->get_table_access())) {
+    das_rtdef.table_access_ = das_ctx.find_table_access(table_ref_id, ref_table_id);
+    if (OB_ISNULL(das_rtdef.table_access_)) {
+      if (OB_ISNULL(access_meta)) {
         ret = OB_ERR_UNEXPECTED;
-      } else if (OB_FAIL(das_ctx.extended_table_loc(*loc_meta, das_rtdef.table_loc_))) {
+      } else if (OB_FAIL(das_ctx.ensure_table_access(*access_meta, das_rtdef.table_access_))) {
       }
     }
   }
@@ -1307,12 +1890,12 @@ int ObDMLService::init_ins_rtdef(
 {
   int ret = OB_SUCCESS;
   dml_rtctx.get_exec_ctx().set_dml_event(ObDmlEventType::DE_INSERTING);
-  const ObDASTableLocMeta *loc_meta = get_table_loc_meta(ins_ctdef.multi_ctdef_);
+  const DASTableAccessMeta *access_meta = get_table_access_meta(ins_ctdef.multi_ctdef_);
   if (OB_FAIL(ObDASUtils::check_nested_sql_mutating(ins_ctdef.das_ctdef_.index_tid_, dml_rtctx.get_exec_ctx()))) {
   } else if (OB_FAIL(init_das_dml_rtdef(dml_rtctx,
                                        ins_ctdef.das_ctdef_,
                                        ins_rtdef.das_rtdef_,
-                                       loc_meta))) {
+                                       access_meta))) {
   } else if (OB_FAIL(init_related_das_rtdef(dml_rtctx, ins_ctdef.related_ctdefs_, ins_rtdef.related_rtdefs_))) {
   } else if (OB_FAIL(init_trigger_for_insert(dml_rtctx, ins_ctdef, ins_rtdef, clear_exprs))) {
   } else if (OB_FAIL(init_fk_checker_array(dml_rtctx, ins_ctdef, ins_rtdef.fk_checker_array_))) {
@@ -1347,12 +1930,12 @@ int ObDMLService::init_del_rtdef(ObDMLRtCtx &dml_rtctx,
 {
   int ret = OB_SUCCESS;
   dml_rtctx.get_exec_ctx().set_dml_event(ObDmlEventType::DE_DELETING);
-  const ObDASTableLocMeta *loc_meta = get_table_loc_meta(del_ctdef.multi_ctdef_);
+  const DASTableAccessMeta *access_meta = get_table_access_meta(del_ctdef.multi_ctdef_);
     if (OB_FAIL(ObDASUtils::check_nested_sql_mutating(del_ctdef.das_ctdef_.index_tid_, dml_rtctx.get_exec_ctx()))) {
   } else if (OB_FAIL(init_das_dml_rtdef(dml_rtctx,
                                        del_ctdef.das_ctdef_,
                                        del_rtdef.das_rtdef_,
-                                       loc_meta))) {
+                                       access_meta))) {
   } else if (OB_FAIL(init_related_das_rtdef(dml_rtctx, del_ctdef.related_ctdefs_, del_rtdef.related_rtdefs_))) {
   } else if (OB_FAIL(init_trigger_for_delete(dml_rtctx, del_ctdef, del_rtdef))) {
   } else if (OB_FAIL(init_fk_checker_array(dml_rtctx, del_ctdef, del_rtdef.fk_checker_array_))) {
@@ -1471,13 +2054,13 @@ int ObDMLService::init_upd_rtdef(
   ObIArray<ObForeignKeyChecker*> &fk_checkers)
 {
   int ret = OB_SUCCESS;
-  const ObDASTableLocMeta *loc_meta = get_table_loc_meta(upd_ctdef.multi_ctdef_);
+  const DASTableAccessMeta *access_meta = get_table_access_meta(upd_ctdef.multi_ctdef_);
   dml_rtctx.get_exec_ctx().set_dml_event(ObDmlEventType::DE_UPDATING);
   if (OB_FAIL(ObDASUtils::check_nested_sql_mutating(upd_ctdef.dupd_ctdef_.index_tid_, dml_rtctx.get_exec_ctx()))) {
   } else if (OB_FAIL(init_das_dml_rtdef(dml_rtctx,
                                        upd_ctdef.dupd_ctdef_,
                                        upd_rtdef.dupd_rtdef_,
-                                       loc_meta))) {
+                                       access_meta))) {
   } else if (OB_FAIL(init_related_das_rtdef(dml_rtctx, upd_ctdef.related_upd_ctdefs_, upd_rtdef.related_upd_rtdefs_))) {
   } else if (OB_FAIL(init_trigger_for_update(dml_rtctx, upd_ctdef, upd_rtdef, dml_rtctx.op_, clear_exprs))) {
   } else if (OB_FAIL(init_fk_checker_array(dml_rtctx, upd_ctdef, upd_rtdef.fk_checker_array_))) {
@@ -1581,14 +2164,14 @@ int ObDMLService::init_das_ins_rtdef_for_update(ObDMLRtCtx &dml_rtctx,
 {
   int ret = OB_SUCCESS;
   ObIAllocator &allocator = dml_rtctx.get_exec_ctx().get_allocator();
-  const ObDASTableLocMeta *loc_meta = get_table_loc_meta(upd_ctdef.multi_ctdef_);
+  const DASTableAccessMeta *access_meta = get_table_access_meta(upd_ctdef.multi_ctdef_);
   if (OB_FAIL(ObDASTaskFactory::alloc_das_rtdef(DAS_OP_TABLE_INSERT,
                                                 allocator,
                                                 upd_rtdef.dins_rtdef_))) {
   } else if (OB_FAIL(init_das_dml_rtdef(dml_rtctx,
                                         *upd_ctdef.dins_ctdef_,
                                         *upd_rtdef.dins_rtdef_,
-                                        loc_meta))) {
+                                        access_meta))) {
   } else if (OB_FAIL(init_related_das_rtdef(dml_rtctx, upd_ctdef.related_ins_ctdefs_, upd_rtdef.related_ins_rtdefs_))) {
   } else {
     upd_rtdef.dins_rtdef_->related_ctdefs_ = &upd_ctdef.related_ins_ctdefs_;
@@ -1603,14 +2186,14 @@ int ObDMLService::init_das_del_rtdef_for_update(ObDMLRtCtx &dml_rtctx,
 {
   int ret = OB_SUCCESS;
   ObIAllocator &allocator = dml_rtctx.get_exec_ctx().get_allocator();
-  const ObDASTableLocMeta *loc_meta = get_table_loc_meta(upd_ctdef.multi_ctdef_);
+  const DASTableAccessMeta *access_meta = get_table_access_meta(upd_ctdef.multi_ctdef_);
   if (OB_FAIL(ObDASTaskFactory::alloc_das_rtdef(DAS_OP_TABLE_DELETE,
                                                 allocator,
                                                 upd_rtdef.ddel_rtdef_))) {
   } else if (OB_FAIL(init_das_dml_rtdef(dml_rtctx,
                                         *upd_ctdef.ddel_ctdef_,
                                         *upd_rtdef.ddel_rtdef_,
-                                        loc_meta))) {
+                                        access_meta))) {
   } else if (OB_FAIL(init_related_das_rtdef(dml_rtctx, upd_ctdef.related_del_ctdefs_, upd_rtdef.related_del_rtdefs_))) {
   } else {
     upd_rtdef.ddel_rtdef_->related_ctdefs_ = &upd_ctdef.related_del_ctdefs_;
@@ -1625,14 +2208,14 @@ int ObDMLService::init_das_lock_rtdef_for_update(ObDMLRtCtx &dml_rtctx,
 {
   int ret = OB_SUCCESS;
   ObIAllocator &allocator = dml_rtctx.get_exec_ctx().get_allocator();
-  const ObDASTableLocMeta *loc_meta = get_table_loc_meta(upd_ctdef.multi_ctdef_);
+  const DASTableAccessMeta *access_meta = get_table_access_meta(upd_ctdef.multi_ctdef_);
   if (OB_FAIL(ObDASTaskFactory::alloc_das_rtdef(DAS_OP_TABLE_LOCK,
                                                 allocator,
                                                 upd_rtdef.dlock_rtdef_))) {
   } else if (OB_FAIL(init_das_dml_rtdef(dml_rtctx,
                                         *upd_ctdef.dlock_ctdef_,
                                         *upd_rtdef.dlock_rtdef_,
-                                        loc_meta))) {
+                                        access_meta))) {
   }
   return ret;
 }
@@ -1642,8 +2225,8 @@ int ObDMLService::init_lock_rtdef(ObDMLRtCtx &dml_rtctx,
                                   int64_t wait_ts)
 {
   lock_rtdef.das_rtdef_.for_upd_wait_time_ = wait_ts;
-  const ObDASTableLocMeta *loc_meta = get_table_loc_meta(lock_ctdef.multi_ctdef_);
-  return init_das_dml_rtdef(dml_rtctx, lock_ctdef.das_ctdef_, lock_rtdef.das_rtdef_, loc_meta);
+  const DASTableAccessMeta *access_meta = get_table_access_meta(lock_ctdef.multi_ctdef_);
+  return init_das_dml_rtdef(dml_rtctx, lock_ctdef.das_ctdef_, lock_rtdef.das_rtdef_, access_meta);
 }
 
 int ObDMLService::check_agg_task_state(ObDMLRtCtx &dml_rtctx, ObIDASTaskOp *das_op, int64_t row_size, bool &reach_mem_limit)
@@ -1705,7 +2288,7 @@ int ObDMLService::parallel_submit_das_task(ObDMLRtCtx &dml_rtctx, ObDasAggregate
 template <int N>
 int ObDMLService::write_row_to_das_op(const ObDASDMLBaseCtDef &ctdef,
                                       ObDASDMLBaseRtDef &rtdef,
-                                      const ObDASTabletLoc *tablet_loc,
+                                      const DASRuntimeTabletAccess *tablet_access,
                                       ObDMLRtCtx &dml_rtctx,
                                       const ExprFixedArray &row,
                                       ObExpr *trans_info_expr,
@@ -1724,8 +2307,24 @@ int ObDMLService::write_row_to_das_op(const ObDASDMLBaseCtDef &ctdef,
       ObDASWriteBuffer::DAS_WITH_TRANS_INFO_EXTEND_SIZE : ObDASWriteBuffer::DAS_ROW_DEFAULT_EXTEND_SIZE;
   // 1. find das dml op
   OpType *dml_op = nullptr;
-  if (OB_UNLIKELY(!dml_rtctx.das_ref_.has_das_op(tablet_loc, dml_op))) {
-    if (OB_FAIL(dml_rtctx.das_ref_.prepare_das_task(tablet_loc, dml_op))) {
+  // One upsert batch can carry both statement text and vectors fetched from
+  // storage. They need different projectors, so they cannot share one task.
+  DasVecDatumKind vec_datum_kind = DAS_VEC_DATUM_TEXT;
+  if (N == DAS_OP_TABLE_INSERT) {
+    bool uses_stored_embedding = ctdef.is_embedded_vec_from_old_row_;
+    if (OB_NOT_NULL(rtdef.related_ctdefs_)) {
+      for (int64_t i = 0; !uses_stored_embedding && i < rtdef.related_ctdefs_->count(); ++i) {
+        const ObDASDMLBaseCtDef *related_ctdef = rtdef.related_ctdefs_->at(i);
+        uses_stored_embedding = OB_NOT_NULL(related_ctdef)
+            && related_ctdef->is_embedded_vec_from_old_row_;
+      }
+    }
+    if (uses_stored_embedding) {
+      vec_datum_kind = DAS_VEC_DATUM_EMBEDDED;
+    }
+  }
+  if (OB_UNLIKELY(!dml_rtctx.das_ref_.has_das_op(tablet_access, dml_op, vec_datum_kind))) {
+    if (OB_FAIL(dml_rtctx.das_ref_.prepare_das_task(tablet_access, dml_op, vec_datum_kind))) {
     } else if (OB_FAIL(dml_op->init_task_info(extend_size))) {
     } else {
       dml_op->set_das_ctdef(static_cast<const CtDefType*>(&ctdef));
@@ -1749,7 +2348,7 @@ int ObDMLService::write_row_to_das_op(const ObDASDMLBaseCtDef &ctdef,
     }
     if (OB_SUCC(ret) &&
         rtdef.related_ctdefs_ != nullptr && !rtdef.related_ctdefs_->empty()) {
-      if (OB_FAIL(add_related_index_info(*tablet_loc,
+      if (OB_FAIL(add_related_index_info(*tablet_access,
                                          *rtdef.related_ctdefs_,
                                          *rtdef.related_rtdefs_,
                                          *dml_op))) {
@@ -1781,7 +2380,7 @@ int ObDMLService::write_row_to_das_op(const ObDASDMLBaseCtDef &ctdef,
   return ret;
 }
 
-int ObDMLService::add_related_index_info(const ObDASTabletLoc &tablet_loc,
+int ObDMLService::add_related_index_info(const DASRuntimeTabletAccess &tablet_access,
                                          const DASDMLCtDefArray &related_ctdefs,
                                          DASDMLRtDefArray &related_rtdefs,
                                          ObIDASTaskOp &das_op)
@@ -1791,13 +2390,13 @@ int ObDMLService::add_related_index_info(const ObDASTabletLoc &tablet_loc,
   das_op.get_related_rtdefs().set_capacity(related_rtdefs.count());
   das_op.get_related_tablet_ids().set_capacity(related_ctdefs.count());
   for (int64_t i = 0; OB_SUCC(ret) && i < related_ctdefs.count(); ++i) {
-    ObDASTabletLoc *index_tablet_loc = ObDASUtils::get_related_tablet_loc(
-        const_cast<ObDASTabletLoc&>(tablet_loc), related_ctdefs.at(i)->index_tid_);
-    if (OB_ISNULL(index_tablet_loc)) {
+    DASRuntimeTabletAccess *index_tablet_access = ObDASUtils::get_related_tablet_access(
+        const_cast<DASRuntimeTabletAccess&>(tablet_access), related_ctdefs.at(i)->index_tid_);
+    if (OB_ISNULL(index_tablet_access)) {
       ret = OB_ERR_UNEXPECTED;
     } else if (OB_FAIL(das_op.get_related_ctdefs().push_back(related_ctdefs.at(i)))) {
     } else if (OB_FAIL(das_op.get_related_rtdefs().push_back(related_rtdefs.at(i)))) {
-    } else if (OB_FAIL(das_op.get_related_tablet_ids().push_back(index_tablet_loc->tablet_id_))) {
+    } else if (OB_FAIL(das_op.get_related_tablet_ids().push_back(index_tablet_access->tablet_id_))) {
     }
   }
   return ret;
@@ -1961,13 +2560,13 @@ int ObDMLService::check_local_index_affected_rows(int64_t table_affected_rows,
 }
 
 template <typename T>
-const ObDASTableLocMeta *ObDMLService::get_table_loc_meta(const T *multi_ctdef)
+const DASTableAccessMeta *ObDMLService::get_table_access_meta(const T *multi_ctdef)
 {
-  const ObDASTableLocMeta *loc_meta = nullptr;
+  const DASTableAccessMeta *access_meta = nullptr;
   if (multi_ctdef != nullptr) {
-    loc_meta = &(multi_ctdef->loc_meta_);
+    access_meta = &(multi_ctdef->access_meta_);
   }
-  return loc_meta;
+  return access_meta;
 }
 
 int ObDMLService::init_related_das_rtdef(ObDMLRtCtx &dml_rtctx,
@@ -1996,7 +2595,7 @@ int ObDMLService::init_related_das_rtdef(ObDMLRtCtx &dml_rtctx,
 }
 
 int ObDMLService::check_dml_tablet_validity(ObDMLRtCtx &dml_rtctx,
-                                            const ObDASTabletLoc &tablet_loc,
+                                            const DASRuntimeTabletAccess &tablet_access,
                                             const ExprFixedArray &row,
                                             const ObDMLBaseCtDef &dml_ctdef,
                                             ObDMLBaseRtDef &dml_rtdef)
@@ -2004,18 +2603,18 @@ int ObDMLService::check_dml_tablet_validity(ObDMLRtCtx &dml_rtctx,
   int ret = OB_SUCCESS;
   if ((config::_enable_defensive_check() == 2)) {
     //only strict defensive check need to check tablet validity, otherwise ignore it
-    ObTableLocation *tmp_location = nullptr;
+    TableAccessPlan *access_plan = nullptr;
     ObSEArray<ObTabletID, 1> tablet_ids;
     ObSEArray<ObObjectID, 1> partition_ids;
-    uint64_t table_id = tablet_loc.loc_meta_->ref_table_id_;
+    uint64_t table_id = tablet_access.access_meta_->ref_table_id_;
     ObIAllocator &allocator = dml_rtctx.get_exec_ctx().get_allocator();
-    if (OB_ISNULL(dml_rtdef.check_location_)) {
-      void *location_buf = allocator.alloc(sizeof(ObTableLocation));
-      if (OB_ISNULL(location_buf)) {
+    if (OB_ISNULL(dml_rtdef.check_access_plan_)) {
+      void *access_buf = allocator.alloc(sizeof(TableAccessPlan));
+      if (OB_ISNULL(access_buf)) {
         ret = OB_ALLOCATE_MEMORY_FAILED;
       } else {
-        dml_rtdef.check_location_ = new(location_buf) ObTableLocation(allocator);
-        tmp_location = dml_rtdef.check_location_;
+        dml_rtdef.check_access_plan_ = new(access_buf) TableAccessPlan(allocator);
+        access_plan = dml_rtdef.check_access_plan_;
         ObSchemaGetterGuard *schema_guard = dml_rtctx.get_exec_ctx().get_sql_ctx()->schema_guard_;
         ObSQLSessionInfo *session = dml_rtctx.get_exec_ctx().get_my_session();
         ObSqlSchemaGuard sql_schema_guard;
@@ -2024,12 +2623,12 @@ int ObDMLService::check_dml_tablet_validity(ObDMLRtCtx &dml_rtctx,
         // If the table-level schema_version is not equal, directly report an error schema_again
         if (OB_ISNULL(schema_guard) || OB_ISNULL(session)) {
           ret = OB_ERR_UNEXPECTED;
-        } else if (OB_FAIL(tmp_location->init_table_location_with_column_ids(
+        } else if (OB_FAIL(access_plan->init_access_plan_with_column_ids(
             sql_schema_guard, table_id, dml_ctdef.column_ids_, dml_rtctx.get_exec_ctx()))) {
         }
       }
     } else {
-      tmp_location = dml_rtdef.check_location_;
+      access_plan = dml_rtdef.check_access_plan_;
     }
 
     if (OB_SUCC(ret)) {
@@ -2037,13 +2636,13 @@ int ObDMLService::check_dml_tablet_validity(ObDMLRtCtx &dml_rtctx,
                                        dml_rtctx.get_eval_ctx(),
                                        dml_rtdef,
                                        dml_rtctx.get_exec_ctx().get_allocator()))) {
-      } else if (OB_FAIL(tmp_location->calculate_tablet_id_by_row(dml_rtctx.get_exec_ctx(),
+      } else if (OB_FAIL(access_plan->calculate_tablet_id_by_row(dml_rtctx.get_exec_ctx(),
                                                                   table_id,
                                                                   dml_ctdef.column_ids_,
                                                                   *dml_rtdef.check_row_,
                                                                   tablet_ids,
                                                                   partition_ids))) {
-      } else if (tablet_ids.count() != 1 || tablet_loc.tablet_id_ != tablet_ids.at(0)) {
+      } else if (tablet_ids.count() != 1 || tablet_access.tablet_id_ != tablet_ids.at(0)) {
         ObSchemaGetterGuard *schema_guard = dml_rtctx.get_exec_ctx().get_sql_ctx()->schema_guard_;
         ObSQLSessionInfo *session = dml_rtctx.get_exec_ctx().get_my_session();
         const ObTableSchema *table_schema = nullptr;
@@ -2063,10 +2662,10 @@ int ObDMLService::check_dml_tablet_validity(ObDMLRtCtx &dml_rtctx,
           ObString func_name = ObString::make_string("check_dml_tablet_validity");
           LOG_USER_ERROR(OB_ERR_DEFENSIVE_CHECK, func_name.length(), func_name.ptr());
           LOG_ERROR("Fatal Error!!! Catch a defensive error!", K(ret),
-                    K(tablet_loc), K(tablet_ids),
-                    KPC(dml_rtdef.check_row_), KPC(dml_rtdef.check_location_));
+                    K(tablet_access), K(tablet_ids),
+                    KPC(dml_rtdef.check_row_), KPC(dml_rtdef.check_access_plan_));
           LOG_ERROR("Fatal Error!!! Catch a defensive error!", K(ret), K(table_schema->get_schema_version()), K(dml_ctdef.das_base_ctdef_.schema_version_),
-                    KPC(tmp_location), KPC(table_schema));
+                    KPC(access_plan), KPC(table_schema));
         }
       }
     }
@@ -2123,9 +2722,332 @@ int ObDMLService::get_nested_delete_ctx(const uint64_t table_id,
   return ret;
 }
 
+int process_ai_column_row_impl(ObDMLModifyRowNode &modify_row,
+                               ObAIColumnDMLBatch &batch)
+{
+  int ret = OB_SUCCESS;
+  ObTableModifyOp *op = modify_row.dml_op_;
+  const ObDMLBaseCtDef *dml_ctdef = modify_row.dml_ctdef_;
+  ObSchemaGetterGuard *schema_guard = NULL;
+  ObSQLSessionInfo *session = NULL;
+  const ObTableSchema *base_schema = NULL;
+  ObSEArray<const ObAIColumnSchema *, 4> affected_ai_columns;
+  const ObDmlEventType event = modify_row.dml_event_;
+  const bool is_insert = ObDmlEventType::DE_INSERTING == event;
+  const bool is_update = ObDmlEventType::DE_UPDATING == event;
+  const bool is_delete = ObDmlEventType::DE_DELETING == event;
+
+  if (OB_ISNULL(op) || OB_ISNULL(dml_ctdef)) {
+    ret = OB_INVALID_ARGUMENT;
+    LOG_WARN("invalid AI column DML row", K(ret), KP(op), KP(dml_ctdef));
+  } else if (!op->need_ai_column_process(*dml_ctdef)) {
+    // Ordinary tables and the AI-owned nested statements have nothing to do.
+  } else if (!is_insert && !is_update && !is_delete) {
+    ret = OB_ERR_UNEXPECTED;
+    LOG_WARN("unsupported AI column DML event", K(ret), K(event));
+  } else if (OB_ISNULL(session = op->get_exec_ctx().get_my_session())
+             || OB_ISNULL(op->get_exec_ctx().get_sql_ctx())
+             || OB_ISNULL(schema_guard = op->get_exec_ctx().get_sql_ctx()->schema_guard_)) {
+    ret = OB_ERR_UNEXPECTED;
+    LOG_WARN("AI column DML session or schema guard is null", K(ret),
+             KP(session), KP(schema_guard));
+  } else if (OB_FAIL(schema_guard->get_table_schema(
+                 dml_ctdef->das_base_ctdef_.index_tid_, base_schema))) {
+    LOG_WARN("failed to get AI base table schema", K(ret),
+             K(dml_ctdef->das_base_ctdef_.index_tid_));
+  } else if (OB_ISNULL(base_schema)
+             || base_schema->get_ai_column_schema_count() <= 0) {
+    ret = OB_ERR_UNEXPECTED;
+    LOG_WARN("AI base table schema is invalid", K(ret), KPC(base_schema));
+  }
+
+  for (int64_t i = 0; OB_SUCC(ret)
+          && i < base_schema->get_ai_column_schema_count(); ++i) {
+    const ObAIColumnSchema *ai_schema = base_schema->get_ai_column_schema_by_idx(i);
+    bool affected = is_insert;
+    if (OB_ISNULL(ai_schema)) {
+      ret = OB_ERR_UNEXPECTED;
+      LOG_WARN("AI column schema is null", K(ret), K(i), KPC(base_schema));
+    }
+    if (OB_SUCC(ret) && is_update) {
+      const ObUpdCtDef &upd_ctdef = static_cast<const ObUpdCtDef &>(*dml_ctdef);
+      // The resolver marks an invalidated derivation by adding its otherwise
+      // non-writable AI result column as an implicit assignment.
+      affected = is_ai_column_assigned(upd_ctdef, ai_schema->get_column_id());
+    }
+    if (OB_SUCC(ret)
+        && OB_INVALID_ID != session->get_ai_column_backfill_column_id()
+        && ai_schema->get_column_id()
+               != session->get_ai_column_backfill_column_id()) {
+      affected = false;
+    }
+    if (OB_SUCC(ret) && affected
+        && OB_FAIL(affected_ai_columns.push_back(ai_schema))) {
+      LOG_WARN("failed to collect affected AI column", K(ret), K(i));
+    }
+  }
+
+  // An unrelated UPDATE produces no new request. DELETE still has to remove a
+  // possibly pending task even though it has no affected-column list.
+  if (OB_SUCC(ret) && is_update && affected_ai_columns.empty()) {
+    return OB_SUCCESS;
+  }
+
+  ObArenaAllocator &alloc = batch.allocator_;
+  char *new_key_predicate = NULL;
+  int64_t new_key_predicate_len = 0;
+  int64_t new_key_predicate_pos = 0;
+  char request_hex[33] = {'\0'};
+
+  // Batch UPDATE commonly stores one full row instead of separate old/new
+  // StoredRows.  The caller has already restored full_row_ into the ctdef
+  // expressions, whose old_row_/new_row_ views are therefore authoritative.
+  const ObExprPtrIArray *old_row = dml_ctdef->old_row_.empty()
+      ? NULL : &dml_ctdef->old_row_;
+  const ObExprPtrIArray *new_row = dml_ctdef->new_row_.empty()
+      ? NULL : &dml_ctdef->new_row_;
+  if (OB_SUCC(ret) && (is_update || is_delete) && OB_ISNULL(old_row)) {
+    ret = OB_ERR_UNEXPECTED;
+    LOG_WARN("AI maintenance old row is null", K(ret), K(event));
+  }
+  if (OB_SUCC(ret) && !is_delete) {
+    if (OB_ISNULL(new_row)) {
+      ret = OB_ERR_UNEXPECTED;
+      LOG_WARN("AI maintenance new row is null", K(ret), K(event));
+    } else if (OB_FAIL(append_ai_rowkey_predicate(
+                   *op, *base_schema, *dml_ctdef, *new_row,
+                   new_key_predicate, new_key_predicate_len,
+                   new_key_predicate_pos, alloc))) {
+      LOG_WARN("failed to build new AI rowkey predicate", K(ret));
+    } else if (new_key_predicate_pos > AI_TASK_MAX_ROWKEY_PREDICATE_BYTES) {
+      ret = OB_SIZE_OVERFLOW;
+      LOG_WARN("AI rowkey predicate exceeds centralized task bound", K(ret),
+               K(new_key_predicate_pos),
+               K(AI_TASK_MAX_ROWKEY_PREDICATE_BYTES));
+    } else if (affected_ai_columns.empty()) {
+      ret = OB_ERR_UNEXPECTED;
+      LOG_WARN("AI DML has no affected columns", K(ret), K(event));
+    } else if (OB_FAIL(read_ai_request_hex(
+                   modify_row,
+                   affected_ai_columns.at(0)->get_request_column_id(),
+                   request_hex))) {
+      LOG_WARN("failed to read AI request id from original DML row", K(ret));
+    }
+  }
+
+  if (OB_SUCC(ret) && (is_update || is_delete)) {
+    const int64_t delete_column_count = is_delete
+        ? base_schema->get_ai_column_schema_count()
+        : affected_ai_columns.count();
+    for (int64_t i = 0; OB_SUCC(ret) && i < delete_column_count; ++i) {
+      const ObAIColumnSchema *ai_schema = is_delete
+          ? base_schema->get_ai_column_schema_by_idx(i)
+          : affected_ai_columns.at(i);
+      bool request_is_null = false;
+      char *request_literal = NULL;
+      int64_t request_literal_len = 0;
+      int64_t request_literal_pos = 0;
+      if (OB_ISNULL(ai_schema)) {
+        ret = OB_ERR_UNEXPECTED;
+        LOG_WARN("AI task delete schema is null", K(ret), K(i));
+      } else if (OB_FAIL(append_ai_nullable_column_literal(
+                     op->get_eval_ctx(), *dml_ctdef, *old_row,
+                     ai_schema->get_request_column_id(),
+                     request_literal, request_literal_len,
+                     request_literal_pos, alloc,
+                     op->get_obj_print_params(), request_is_null))) {
+        LOG_WARN("failed to read old AI request id", K(ret), K(i));
+      } else if (!request_is_null) {
+        if (0 == batch.delete_count_) {
+          if (OB_FAIL(databuff_printf(
+                  batch.delete_sql_, batch.delete_sql_len_,
+                  batch.delete_sql_pos_, alloc, "DELETE FROM "))) {
+            LOG_WARN("failed to start centralized AI task delete", K(ret));
+          } else if (OB_FAIL(append_ai_task_table(
+                         batch.delete_sql_, batch.delete_sql_len_,
+                         batch.delete_sql_pos_, alloc))) {
+            LOG_WARN("failed to append centralized AI task table", K(ret));
+          } else if (OB_FAIL(databuff_printf(
+                         batch.delete_sql_, batch.delete_sql_len_,
+                         batch.delete_sql_pos_, alloc, " WHERE "))) {
+            LOG_WARN("failed to append centralized AI task WHERE", K(ret));
+          }
+        } else if (OB_FAIL(databuff_printf(
+                       batch.delete_sql_, batch.delete_sql_len_,
+                       batch.delete_sql_pos_, alloc, " OR "))) {
+          LOG_WARN("failed to append AI task delete delimiter", K(ret));
+        }
+        if (OB_SUCC(ret) && OB_FAIL(databuff_printf(
+                batch.delete_sql_, batch.delete_sql_len_,
+                batch.delete_sql_pos_, alloc,
+                "(`%s` = %lu AND `%s` = %.*s AND `%s` = %lu)",
+                AI_TASK_TABLE_ID, base_schema->get_table_id(),
+                AI_TASK_REQUEST_ID,
+                static_cast<int>(request_literal_pos), request_literal,
+                AI_TASK_COLUMN_ID, ai_schema->get_column_id()))) {
+          LOG_WARN("failed to append AI task delete predicate", K(ret), K(i));
+        } else if (OB_SUCC(ret)) {
+          ++batch.delete_count_;
+        }
+      }
+    }
+  }
+
+  if (OB_SUCC(ret) && !is_delete) {
+    if (0 == batch.task_count_) {
+      if (OB_FAIL(databuff_printf(
+              batch.task_put_sql_, batch.task_put_sql_len_,
+              batch.task_put_sql_pos_, alloc, "REPLACE INTO "))) {
+        LOG_WARN("failed to start AI task PUT", K(ret));
+      } else if (OB_FAIL(append_ai_task_table(
+                     batch.task_put_sql_, batch.task_put_sql_len_,
+                     batch.task_put_sql_pos_, alloc))) {
+        LOG_WARN("failed to append centralized AI task table", K(ret));
+      } else if (OB_FAIL(databuff_printf(
+                     batch.task_put_sql_, batch.task_put_sql_len_,
+                     batch.task_put_sql_pos_, alloc, " ("))) {
+        LOG_WARN("failed to start centralized AI task columns", K(ret));
+      }
+      const char *task_columns[] = {
+          AI_TASK_TABLE_ID, AI_TASK_REQUEST_ID, AI_TASK_COLUMN_ID,
+          AI_TASK_ROWKEY_PREDICATE, AI_TASK_SPEC_VERSION, AI_TASK_STATE,
+          AI_TASK_RETRY_COUNT, AI_TASK_ELIGIBLE_TS, AI_TASK_LEASE_TOKEN,
+          AI_TASK_LAST_ERROR_CODE, AI_TASK_LAST_ERROR_MESSAGE,
+          AI_TASK_GMT_CREATE, AI_TASK_GMT_MODIFIED};
+      for (int64_t i = 0; OB_SUCC(ret)
+              && i < static_cast<int64_t>(ARRAYSIZEOF(task_columns)); ++i) {
+        if (i > 0 && OB_FAIL(databuff_printf(
+                batch.task_put_sql_, batch.task_put_sql_len_,
+                batch.task_put_sql_pos_, alloc, ", "))) {
+          LOG_WARN("failed to append AI task column delimiter", K(ret));
+        } else if (OB_FAIL(append_ai_identifier(
+                       batch.task_put_sql_, batch.task_put_sql_len_,
+                       batch.task_put_sql_pos_, alloc,
+                       ObString::make_string(task_columns[i])))) {
+          LOG_WARN("failed to append AI task column", K(ret), K(i));
+        }
+      }
+      if (OB_SUCC(ret) && OB_FAIL(databuff_printf(
+              batch.task_put_sql_, batch.task_put_sql_len_,
+              batch.task_put_sql_pos_, alloc, ") VALUES "))) {
+        LOG_WARN("failed to append AI task VALUES", K(ret));
+      }
+    }
+    for (int64_t i = 0; OB_SUCC(ret) && i < affected_ai_columns.count(); ++i) {
+      const ObAIColumnSchema *ai_schema = affected_ai_columns.at(i);
+      if (batch.task_count_ > 0
+          && OB_FAIL(databuff_printf(
+                 batch.task_put_sql_, batch.task_put_sql_len_,
+                 batch.task_put_sql_pos_, alloc, ", "))) {
+        LOG_WARN("failed to append AI task row delimiter", K(ret));
+      } else if (OB_FAIL(databuff_printf(
+                     batch.task_put_sql_, batch.task_put_sql_len_,
+                     batch.task_put_sql_pos_, alloc,
+                     "(%lu, X'%s', %lu, CONVERT(", base_schema->get_table_id(),
+                     request_hex, ai_schema->get_column_id()))) {
+        LOG_WARN("failed to append centralized AI task key", K(ret), K(i));
+      } else if (OB_FAIL(append_ai_hex_literal(
+                     batch.task_put_sql_, batch.task_put_sql_len_,
+                     batch.task_put_sql_pos_, alloc,
+                     new_key_predicate, new_key_predicate_pos))) {
+        LOG_WARN("failed to append AI task rowkey predicate", K(ret), K(i));
+      } else if (OB_FAIL(databuff_printf(
+                     batch.task_put_sql_, batch.task_put_sql_len_,
+                     batch.task_put_sql_pos_, alloc,
+                     " USING utf8mb4), %ld, %d, 0, "
+                     "NOW(6), "
+                     "NULL, NULL, NULL, NOW(6), NOW(6))",
+                     ai_schema->get_spec_version(),
+                     static_cast<int>(AI_COLUMN_TASK_STATE_PENDING)))) {
+        LOG_WARN("failed to append AI task row", K(ret), K(i), KPC(ai_schema));
+      } else {
+        ++batch.task_count_;
+      }
+    }
+  }
+  return ret;
+}
+
+int execute_ai_column_batch(ObTableModifyOp &op, ObAIColumnDMLBatch &batch)
+{
+  int ret = OB_SUCCESS;
+  ObSQLSessionInfo *session = op.get_exec_ctx().get_my_session();
+  const bool has_delete = batch.delete_count_ > 0;
+  const bool has_task_put = batch.task_count_ > 0;
+  if (!has_delete && !has_task_put) {
+    // This DML batch did not touch an AI dependency.
+  } else if (OB_ISNULL(session)) {
+    ret = OB_ERR_UNEXPECTED;
+    LOG_WARN("AI batch session is null", K(ret));
+  } else if (has_delete && OB_FAIL(databuff_printf(
+                 batch.delete_sql_, batch.delete_sql_len_,
+                 batch.delete_sql_pos_, batch.allocator_, "%c", '\0'))) {
+    LOG_WARN("failed to terminate AI task delete SQL", K(ret));
+  } else if (has_task_put && OB_FAIL(databuff_printf(
+                 batch.task_put_sql_, batch.task_put_sql_len_,
+                 batch.task_put_sql_pos_, batch.allocator_, "%c", '\0'))) {
+    LOG_WARN("failed to terminate AI task PUT SQL", K(ret));
+  } else if (OB_FAIL(op.open_inner_conn())) {
+    LOG_WARN("failed to open AI batch inner connection", K(ret));
+  } else if (OB_FAIL(op.begin_nested_session(false))) {
+    LOG_WARN("failed to begin AI batch nested session", K(ret));
+  } else {
+    const bool old_internal = session->is_ai_column_internal_dml();
+    int64_t affected_rows = 0;
+    session->set_ai_column_internal_dml(true);
+    if (has_delete && OB_FAIL(execute_ai_maintenance_sql(
+            op, batch.delete_sql_, false, affected_rows))) {
+      LOG_WARN("failed to delete stale AI tasks in batch", K(ret),
+               K(batch.delete_count_));
+    } else if (has_task_put && OB_FAIL(execute_ai_maintenance_sql(
+                   op, batch.task_put_sql_, false, affected_rows))) {
+      LOG_WARN("failed to PUT AI tasks in batch", K(ret),
+               K(batch.task_count_));
+    } else if (has_task_put && affected_rows < batch.task_count_) {
+      ret = OB_ERR_UNEXPECTED;
+      LOG_WARN("AI batch PUT affected fewer rows than requested", K(ret),
+               K(affected_rows), K(batch.task_count_));
+    } else if (has_task_put) {
+      LOG_INFO("AI task batch enqueued in user transaction", K(affected_rows),
+               K(batch.task_count_), K(batch.delete_count_),
+               "task_table_id", OB_ALL_AI_COLUMN_TASK_TID,
+               "task_table_name", OB_ALL_AI_COLUMN_TASK_TNAME);
+    }
+    session->set_ai_column_internal_dml(old_internal);
+    const int end_ret = op.end_nested_session();
+    if (OB_SUCCESS != end_ret) {
+      LOG_WARN("failed to end AI batch nested session", K(end_ret));
+      if (OB_SUCC(ret)) {
+        ret = end_ret;
+      }
+    } else if (OB_SUCC(ret) && has_task_put) {
+      // Nested-session teardown restores the outer snapshot, so publish the
+      // post-commit wake flag only after the restore.
+      session->set_ai_task_wakeup_pending(true);
+    }
+  }
+  return ret;
+}
+
+int ObDMLService::process_ai_column_row(ObDMLModifyRowNode &modify_row)
+{
+  int ret = OB_SUCCESS;
+  ObAIColumnDMLBatch batch;
+  if (OB_FAIL(process_ai_column_row_impl(modify_row, batch))) {
+    LOG_WARN("failed to collect AI maintenance row", K(ret));
+  } else if (OB_ISNULL(modify_row.dml_op_)) {
+    ret = OB_ERR_UNEXPECTED;
+    LOG_WARN("AI maintenance DML operator is null", K(ret));
+  } else if (OB_FAIL(execute_ai_column_batch(*modify_row.dml_op_, batch))) {
+    LOG_WARN("failed to execute AI maintenance row", K(ret));
+  }
+  return ret;
+}
+
 int ObDMLService::handle_after_processing_multi_row(ObDMLModifyRowsList *dml_modify_rows, ObTableModifyOp *dml_op)
 {
   int ret = OB_SUCCESS;
+  ObAIColumnDMLBatch ai_batch;
   bool is_iter_end = true;
   const ObDmlEventType t_insert = ObDmlEventType::DE_INSERTING;
   const ObDmlEventType t_update = ObDmlEventType::DE_UPDATING;
@@ -2179,12 +3101,20 @@ int ObDMLService::handle_after_processing_multi_row(ObDMLModifyRowsList *dml_mod
           } else if (OB_FAIL(TriggerHandle::do_handle_after_row(op, dml_ctdef.trig_ctdef_, dml_rtdef.trig_rtdef_, dml_event))) {
           }
         }
+        if (OB_SUCC(ret) && op.need_ai_column_process(dml_ctdef)
+            && OB_FAIL(process_ai_column_row_impl(modify_row, ai_batch))) {
+          LOG_WARN("failed to maintain AI column task for modified row", K(ret),
+                   K(dml_event), K(dml_ctdef.das_base_ctdef_.index_tid_));
+        }
       }
     }
 
     // check the result of batch foreign key check results
     if (OB_SUCC(ret)) {
       if (dml_op->get_spec().check_fk_batch_ && OB_FAIL(dml_op->perform_batch_fk_check())) {
+        LOG_WARN("failed to perform batch foreign key check", K(ret));
+      } else if (OB_FAIL(execute_ai_column_batch(*dml_op, ai_batch))) {
+        LOG_WARN("failed to execute AI maintenance batch", K(ret));
       } else if (OB_FAIL(!is_iter_end && dml_op->last_store_row_.restore(dml_op->get_child()->get_spec().output_, dml_op->get_eval_ctx()))) {
       }
     }
@@ -2218,6 +3148,11 @@ int ObDMLService::handle_after_processing_single_row(ObDMLModifyRowNode &modify_
       }
     }
     if (OB_SUCC(ret) && OB_FAIL(TriggerHandle::do_handle_after_row(op, dml_ctdef.trig_ctdef_, dml_rtdef.trig_rtdef_, dml_event))) {
+    }
+    if (OB_SUCC(ret) && op.need_ai_column_process(dml_ctdef)
+        && OB_FAIL(process_ai_column_row(modify_row))) {
+      LOG_WARN("failed to maintain AI column task for modified row", K(ret),
+               K(dml_event), K(dml_ctdef.das_base_ctdef_.index_tid_));
     }
   }
   return ret;

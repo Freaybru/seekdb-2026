@@ -1717,7 +1717,12 @@ int ObPL::generate_pl_function(ObExecContext &ctx,
 
   // do compile
   if (OB_SUCC(ret)) {
-    ObPLBuilder builder(compile_alloc,
+    // The resolved ObPLFunctionAST is retained on the func (non-owning) and is
+    // walked by the interpreter after compile() returns, so it has to live on the
+    // func's persistent allocator -- same as the routine path in
+    // generate_pl_function(proc_id). compile_alloc is a function-local arena that
+    // is destroyed on return, which left the retained AST dangling.
+    ObPLBuilder builder(routine->get_allocator(),
                           *(ctx.get_my_session()),
                           *ctx.get_plan_cache(),
                           ctx.get_pl_sql_runtime(),
@@ -2922,7 +2927,29 @@ int ObPL::check_exec_priv(
      && OB_INVALID_ID != pkg_id && !ObTriggerInfo::is_trigger_package_id(pkg_id)
      && OB_INVALID_ID != db_id && OB_INVALID_ID != func_id) {
 
-    CK (exec_ctx.get_my_session() != NULL);
+    ObSQLSessionInfo *session = exec_ctx.get_my_session();
+    const ObPackageInfo *package_info = NULL;
+    CK (OB_NOT_NULL(session));
+    OZ (guard->get_package_info(pkg_id, package_info));
+    CK (OB_NOT_NULL(package_info));
+    // Built-in system packages expose public APIs whose sensitive operations
+    // enforce their own object privileges. User packages need an explicit
+    // database EXECUTE grant unless the effective user owns the package.
+    if (OB_SUCC(ret)
+        && !(package_info->get_database_id() == OB_SYS_DATABASE_ID
+             && package_info->get_owner_id() == OB_SYS_USER_ID)
+        && package_info->get_owner_id() != session->get_priv_user_id()) {
+      ObSessionPrivInfo session_priv;
+      ObStmtNeedPrivs required(exec_ctx.get_allocator());
+      ObNeedPriv need_priv;
+      need_priv.db_ = database_name;
+      need_priv.priv_level_ = OB_PRIV_DB_LEVEL;
+      need_priv.priv_set_ = OB_PRIV_EXECUTE;
+      OZ (guard->get_session_priv_info(session->get_priv_user_id(), database_name, session_priv));
+      OZ (required.need_privs_.init(1));
+      OZ (required.need_privs_.push_back(need_priv));
+      OZ (guard->check_priv(session_priv, session->get_enable_role_array(), required));
+    }
   }
   if (OB_SUCC(ret) && pkg_id == OB_INVALID_ID) {
     share::schema::ObSessionPrivInfo session_priv;

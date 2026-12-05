@@ -471,7 +471,7 @@ typedef enum ObItemType
   T_FUN_SYS_DES_DECRYPT = 762,
   T_FUN_SYS_DES_ENCRYPT = 763,
   T_FUN_SYS_ENCRYPT = 764,
-  T_FUN_SYS_ICU_VERSION = 765,
+  T_RESERVED_765 = 765, // ICU_VERSION removed.
   T_FUN_SYS_CURRENT_USER_PRIV = 766,
   T_FUN_SYS_CURRENT_ROLE = 767,
   T_FUN_SYS_EXTRACT_CERT_EXPIRED_TIME = 768,
@@ -1344,7 +1344,7 @@ typedef enum ObItemType
   T_CHECK_ROOT_TABLE = 3715,
   T_CLEAR_ROOT_TABLE = 3716,
   T_REFRESH_SCHEMA = 3717,
-  T_REFRESH_MEMORY_STAT = 3718,
+  T_RESERVED_3718 = 3718,
   T_NAME_LIST = 3720,
   T_CREATE_DATABASE = 3721,
   T_DROP_DATABASE = 3722,
@@ -1393,7 +1393,6 @@ typedef enum ObItemType
   T_FILE_ID = 3795,
   T_SET_NAMES = 3798,
   T_SET_CHARSET = 3799,
-  T_CLEAR_LOCATION_CACHE = 3800,
   T_EMPTY = 3802,
   T_CONCAT_STRING = 3803,
   T_FOUND_ROWS = 3804,
@@ -1923,7 +1922,7 @@ typedef enum ObItemType
   T_RESERVED_4401 = 4401,
   T_RESERVED_4402 = 4402,
 
-  T_DUMP_MEMORY = 4404,
+  T_RESERVED_4404 = 4404,
   T_RESERVED_4406 = 4406,
   T_ALTER_INDEX_OPTION_EXTENDED = 4408,
 
@@ -2275,6 +2274,14 @@ typedef enum ObItemType
   T_DIFF_TABLE = 4918,
   T_MERGE_TABLE = 4919,
   T_FLUSH_PRIVILEGES = 4920,
+  T_AI_COLUMN_DEFINITION = 4921,
+  T_AI_COLUMN_OPTION_LIST = 4922,
+  T_AI_COLUMN_OPTION = 4923,
+  T_AI_COLUMN_RETRY = 4924,
+  T_SHOW_AI_COLUMNS = 4925,
+  T_FILE_SCAN_TABLE = 4926,
+  T_FILE_LIST_TABLE = 4927,
+  T_FILE_SCHEMA_TABLE = 4928,
   T_MAX //Attention: add a new type before T_MAX
 } ObItemType;
 
@@ -2382,7 +2389,7 @@ typedef enum ObOutlineType
 #define IS_SHOW_STMT(op) (((op) >= T_SHOW_TABLES && (op) <= T_SHOW_GRANTS) || (op) == T_SHOW_TRIGGERS \
                            || (op) == T_SHOW_PROFILE || (op) == T_SHOW_ENGINE || (op) == T_SHOW_OPEN_TABLES \
                            || (op) == T_SHOW_CREATE_USER \
-                           || (op) == T_SHOW_CHECK_TABLE)
+                           || (op) == T_SHOW_CHECK_TABLE || (op) == T_SHOW_AI_COLUMNS)
 
 #define EXPR_OP_NUM (T_MAX_OP-T_MIN_OP-1)
 extern const char *get_type_name(int type);

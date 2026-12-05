@@ -15,7 +15,7 @@
  */
 
 #define USING_LOG_PREFIX SQL_JO
-#include "config_bridge.h"
+#include "rust/config.h"
 #include "ob_join_order.h"
 #include "sql/optimizer/ob_skyline_prunning.h"
 #include "sql/optimizer/ob_log_table_scan.h"
@@ -124,7 +124,7 @@ int ObJoinOrder::get_query_range_count(const QueryRangeInfo &range_info,
   return ret;
 }
 
-int ObJoinOrder::compute_table_location_for_index_info_entry(const uint64_t table_id,
+int ObJoinOrder::compute_index_access_plan(const uint64_t table_id,
                                                             const uint64_t base_table_id,
                                                             IndexInfoEntry *index_info_entry) {
   int ret = OB_SUCCESS;
@@ -133,8 +133,8 @@ int ObJoinOrder::compute_table_location_for_index_info_entry(const uint64_t tabl
     ret = OB_ERR_UNEXPECTED;
   } else if (!index_info_entry->is_index_global()) {
     if (NULL == table_partition_info_) {
-      // generate table location for main table
-      if (OB_FAIL(compute_table_location(table_id_,
+      // generate table access for main table
+      if (OB_FAIL(compute_access_plan(table_id_,
                                         table_meta_info_.ref_table_id_,
                                         false,
                                         table_partition_info_))) {
@@ -144,7 +144,7 @@ int ObJoinOrder::compute_table_location_for_index_info_entry(const uint64_t tabl
   } else if (OB_FAIL(get_table_partition_info_from_available_access_paths(table_id, base_table_id,
                                                  index_info_entry->get_index_id(), table_part_info))) {
   } else if (NULL == table_part_info) {
-    if (OB_FAIL(compute_table_location(table_id, index_info_entry->get_index_id(), true, table_part_info))) {
+    if (OB_FAIL(compute_access_plan(table_id, index_info_entry->get_index_id(), true, table_part_info))) {
     }
   }
   if (OB_SUCC(ret)) {
@@ -177,7 +177,7 @@ int ObJoinOrder::get_table_partition_info_from_available_access_paths(const uint
   return ret;
 }
 
-int ObJoinOrder::compute_table_location(const uint64_t table_id,
+int ObJoinOrder::compute_access_plan(const uint64_t table_id,
                                         const uint64_t ref_table_id,
                                         const bool is_global_index,
                                         ObTablePartitionInfo *&table_partition_info)
@@ -230,7 +230,7 @@ int ObJoinOrder::compute_table_location(const uint64_t table_id,
     if (OB_FAIL(ObOptimizerUtil::extract_parameterized_correlated_filters(get_restrict_infos(),
                                                                           correlated_filters,
                                                                           uncorrelated_filters))) {
-    } else if (OB_FAIL(table_partition_info->init_table_location(*sql_schema_guard,
+    } else if (OB_FAIL(table_partition_info->init_access_plan(*sql_schema_guard,
                                                                   *stmt,
                                                                   exec_ctx,
                                                                   uncorrelated_filters,
@@ -240,17 +240,17 @@ int ObJoinOrder::compute_table_location(const uint64_t table_id,
                                                                   dtc_params,
                                                                   is_dml_table,
                                                                   NULL))) {
-    } else if (OB_FAIL(table_partition_info->calculate_phy_table_location_info(*exec_ctx,
+    } else if (OB_FAIL(table_partition_info->calculate_access_targets(*exec_ctx,
                                                                               *params,
                                                                               dtc_params))) {
     } else {
     }
   }
   if (OB_SUCC(ret)) {
-    //select location for the newly created table partition info
+    //select access for the newly created table partition info
     ObSEArray<ObTablePartitionInfo*, 1> tbl_part_infos;
     if (OB_FAIL(tbl_part_infos.push_back(table_partition_info))) {
-    } else if (OB_FAIL(get_plan()->select_location(tbl_part_infos))) {
+    } else if (OB_FAIL(get_plan()->select_access_targets(tbl_part_infos))) {
     }
   }
   return ret;
@@ -331,7 +331,7 @@ int ObJoinOrder::set_sharding_info_for_base_path(ObIArray<AccessPath *> &access_
   int ret = OB_SUCCESS;
   const ObDMLStmt *stmt = NULL;
   ObOptimizerContext *opt_ctx = NULL;
-  ObTableLocationType location_type = OB_TBL_LOCATION_UNINITIALIZED;
+  TableAccessShape access_shape = TABLE_ACCESS_UNINITIALIZED;
   AccessPath *path = NULL;
   ObShardingInfo *sharding_info = NULL;
   ObTablePartitionInfo *table_partition_info = NULL;
@@ -352,9 +352,9 @@ int ObJoinOrder::set_sharding_info_for_base_path(ObIArray<AccessPath *> &access_
   } else if (OB_ISNULL(table_schema)) {
     ret = OB_ERR_UNEXPECTED;
   } else {
-    location_type = table_partition_info->get_location_type();
+    access_shape = table_partition_info->get_access_shape();
     if (ObGlobalHint::DEFAULT_PARALLEL < path->parallel_
-        && OB_TBL_LOCATION_LOCAL == location_type) {
+        && TABLE_ACCESS_SINGLE_TABLET == access_shape) {
       sharding_info = opt_ctx->get_distributed_sharding();
     } else {
       sharding_info = path->strong_sharding_;
@@ -369,14 +369,14 @@ int ObJoinOrder::set_sharding_info_for_base_path(ObIArray<AccessPath *> &access_
   return ret;
 }
 
-//select location and compute sharding info for index entry
+//select access and compute sharding info for index entry
 int ObJoinOrder::compute_sharding_info_for_index_info_entry(const uint64_t table_id,
                                               const uint64_t base_table_id,
                                               IndexInfoEntry *index_info_entry)
 {
   int ret = OB_SUCCESS;
   ObTablePartitionInfo *part_info = NULL;
-  ObTableLocationType location_type = OB_TBL_LOCATION_UNINITIALIZED;
+  TableAccessShape access_shape = TABLE_ACCESS_UNINITIALIZED;
   ObShardingInfo *sharding_info = NULL;
   if (OB_ISNULL(index_info_entry)
       || OB_ISNULL(part_info = index_info_entry->get_partition_info())) {
@@ -391,8 +391,8 @@ int ObJoinOrder::compute_sharding_info_for_index_info_entry(const uint64_t table
   } else if (NULL != sharding_info) {
     //do nothing
   } else {
-    location_type = part_info->get_location_type();
-    if (OB_FAIL(compute_sharding_info_with_part_info(location_type, part_info, sharding_info))) {
+    access_shape = part_info->get_access_shape();
+    if (OB_FAIL(compute_sharding_info_with_part_info(access_shape, part_info, sharding_info))) {
     }
   }
   if (OB_SUCC(ret)) {
@@ -404,7 +404,7 @@ int ObJoinOrder::compute_sharding_info_for_index_info_entry(const uint64_t table
   return ret;
 }
 
-int ObJoinOrder::compute_sharding_info_with_part_info(ObTableLocationType location_type,
+int ObJoinOrder::compute_sharding_info_with_part_info(TableAccessShape access_shape,
                                                       ObTablePartitionInfo* table_partition_info,
                                                       ObShardingInfo *&sharding_info)
 {
@@ -421,13 +421,13 @@ int ObJoinOrder::compute_sharding_info_with_part_info(ObTableLocationType locati
     LOG_ERROR("failed to allocate memory", K(ret));
   } else {
     sharding_info = new(sharding_info) ObShardingInfo();
-    sharding_info->set_location_type(location_type);
+    sharding_info->set_access_shape(access_shape);
     if (OB_FAIL(sharding_info->init_partition_info(
                                   get_plan()->get_optimizer_context(),
                                   *get_plan()->get_stmt(),
                                   table_partition_info->get_table_id(),
                                   table_partition_info->get_ref_table_id(),
-                                  table_partition_info->get_phy_tbl_location_info_for_update()))) {
+                                  table_partition_info->get_access_targets_for_update()))) {
     } else {
     }
   }
@@ -478,7 +478,7 @@ int ObJoinOrder::compute_base_table_path_plan_type(AccessPath *path)
     }
     if (path->use_das_ ||
         (path->is_global_index_ && path->est_cost_info_.index_meta_info_.is_index_back_)) {
-      path->location_type_ = ObPhyPlanType::OB_PHY_PLAN_UNCERTAIN;
+      path->access_shape_ = ObPhyPlanType::OB_PHY_PLAN_UNCERTAIN;
     }
   }
   return ret;
@@ -505,14 +505,14 @@ int ObJoinOrder::compute_base_table_path_ordering(AccessPath *path)
     path->ordering_.reset();
   } else if (!path->use_das_
              && !path->strong_sharding_->is_distributed()
-             && path->table_partition_info_->get_phy_tbl_location_info().get_partition_cnt() > 1) {
+             && path->table_partition_info_->get_access_targets().get_tablet_count() > 1) {
     // A standalone local plan may cover multiple local tablets without a GI.
     // The table scan executes one task per tablet, so concatenating those tasks
     // cannot preserve the global index order (for example, for hash partitions).
     path->ordering_.reset();
   } else if (path->use_das_ &&
              !path->ordering_.empty() &&
-             path->table_partition_info_->get_phy_tbl_location_info().get_partition_cnt() > 1) {
+             path->table_partition_info_->get_access_targets().get_tablet_count() > 1) {
     if (get_plan()->get_optimizer_context().is_das_keep_order_enabled()) {
       // when enable das keep order optimization, DAS layer can provide a guarantee of local order,
       // otherwise the order is totally not guaranteed.
@@ -524,7 +524,7 @@ int ObJoinOrder::compute_base_table_path_ordering(AccessPath *path)
     path->is_local_order_ = false;
   } else if (get_plan()->get_optimizer_context().is_online_ddl()) {
     path->is_local_order_ = true;
-  } else if (path->table_partition_info_->get_phy_tbl_location_info().get_phy_part_loc_info_list().count() == 1 &&
+  } else if (path->table_partition_info_->get_access_targets().get_tablets().count() == 1 &&
             !is_virtual_table(path->ref_table_id_)) {
     path->is_range_order_ = true;
   } else if (OB_FAIL(path->table_partition_info_->get_not_insert_dml_part_sort_expr(*get_plan()->get_stmt(),
@@ -641,7 +641,7 @@ int ObJoinOrder::get_random_parallel(const int64_t parallel_degree_limit,
                                     K(table_partition_info_->get_ref_table_id()),
                                     K(is_virtual_table(table_partition_info_->get_ref_table_id())));
   } else {
-    const int64_t part_cnt = table_partition_info_->get_phy_tbl_location_info().get_partition_cnt();
+    const int64_t part_cnt = table_partition_info_->get_access_targets().get_tablet_count();
     const bool limit_beyond_part_cnt = ObGlobalHint::UNSET_PARALLEL == parallel_degree_limit
                                        || parallel_degree_limit > part_cnt;
     int64_t parallel_type = ObRandom::rand(0, limit_beyond_part_cnt ? 2 : 1);
@@ -1400,7 +1400,7 @@ int ObJoinOrder::process_vec_index_info(const ObDMLStmt *stmt,
   if (OB_ISNULL(stmt) || OB_ISNULL(schema_guard = OPT_CTX.get_sql_schema_guard())
     || OB_ISNULL(session_info = OPT_CTX.get_session_info())) {
     ret = OB_ERR_UNEXPECTED;
-  } else if (OB_FAIL(ObTableLocation::get_is_weak_read(*stmt, session_info, OPT_CTX.get_exec_ctx()->get_sql_ctx(), is_weak_read))) {
+  } else if (OB_FAIL(TableAccessPlan::get_is_weak_read(*stmt, session_info, OPT_CTX.get_exec_ctx()->get_sql_ctx(), is_weak_read))) {
   } else if (OB_FAIL(schema_guard->get_table_schema(index_id, index_schema))) {
   } else if (OB_ISNULL(index_schema)) {
     ret = OB_ERR_UNEXPECTED;
@@ -1423,6 +1423,7 @@ int ObJoinOrder::process_vec_index_info(const ObDMLStmt *stmt,
     }  else if (OB_FAIL(schema_guard->get_table_schema(vec_index_id, vec_index_schema))) {
     } else if (OB_ISNULL(vec_index_schema)) {
       ret = OB_ERR_UNEXPECTED;
+      LOG_WARN("unexpected nullptr to index schema", K(ret));
     } else {
       is_ipivf = ObVectorIndexUtil::is_sindi_index(vec_index_schema);
       ObVecIndexType pre_vec_type = (vec_index_schema->is_vec_hnsw_index() && helper.vec_index_type_ == ObVecIndexType::VEC_INDEX_ADAPTIVE_SCAN) ? 
@@ -1460,6 +1461,7 @@ int ObJoinOrder::process_vec_index_info(const ObDMLStmt *stmt,
   if (OB_FAIL(ret) || !vector_index_match) {
   } else if (OB_ISNULL(vec_index_schema)) {
     ret = OB_ERR_UNEXPECTED;
+    LOG_WARN("vec_table_schema unexpected null", K(ret));
   } else {
     double selectivity = 0.0;
     if (OB_FAIL(ObOptSelectivity::calculate_selectivity(get_plan()->get_basic_table_metas(),
@@ -2296,7 +2298,7 @@ int ObJoinOrder::fill_index_info_entry(const uint64_t table_id,
         }
       }
       if (OB_SUCC(ret)) {
-        if (OB_FAIL(compute_table_location_for_index_info_entry(table_id, base_table_id, entry))) {
+        if (OB_FAIL(compute_index_access_plan(table_id, base_table_id, entry))) {
         } else if (OB_FAIL(compute_sharding_info_for_index_info_entry(table_id, base_table_id, entry))) {
         }
       }
@@ -3245,8 +3247,8 @@ int ObJoinOrder::create_one_index_merge_path(const uint64_t table_id,
     index_merge_path->est_cost_info_.is_rescan_ = helper.is_inner_path_ || get_plan()->get_is_rescan_subplan();
     index_merge_path->domain_idx_info_.set_domain_idx_type(DomainIndexType::FTS_INDEX);
     if (NULL == table_partition_info_) {
-      // generate table location for main table
-      if (OB_FAIL(compute_table_location(table_id,
+      // generate table access for main table
+      if (OB_FAIL(compute_access_plan(table_id,
                                          ref_table_id,
                                          false,
                                          index_merge_path->table_partition_info_))) {
@@ -5928,7 +5930,7 @@ int oceanbase::sql::Path::assign(const Path &other, common::ObIAllocator *alloca
   strong_sharding_ = other.strong_sharding_;
   exchange_allocated_ = other.exchange_allocated_;
   phy_plan_type_ = other.phy_plan_type_;
-  location_type_ = other.location_type_;
+  access_shape_ = other.access_shape_;
   contain_fake_cte_ = other.contain_fake_cte_;
   contain_pw_merge_op_ = other.contain_pw_merge_op_;
   contain_das_op_ = other.contain_das_op_;
@@ -5956,6 +5958,11 @@ bool oceanbase::sql::Path::is_cte_path() const
 bool oceanbase::sql::Path::is_function_table_path() const
 {
   return NULL != parent_ && parent_->get_type() == FUNCTION_TABLE_ACCESS;
+}
+
+bool oceanbase::sql::Path::is_file_table_path() const
+{
+  return NULL != parent_ && parent_->get_type() == FILE_TABLE_ACCESS;
 }
 
 bool oceanbase::sql::Path::is_json_table_path() const
@@ -6046,7 +6053,7 @@ int oceanbase::sql::Path::compute_path_property_from_log_op()
     is_range_order_ = log_op_->get_is_range_order();
     exchange_allocated_ = log_op_->is_exchange_allocated();
     phy_plan_type_ = log_op_->get_phy_plan_type();
-    location_type_ = log_op_->get_location_type();
+    access_shape_ = log_op_->get_access_shape();
     contain_fake_cte_ = log_op_->get_contains_fake_cte();
     contain_pw_merge_op_ = log_op_->get_contains_pw_merge_op();
     contain_das_op_ = log_op_->get_contains_das_op();
@@ -6712,7 +6719,7 @@ int AccessPath::compute_is_das_dynamic_part_pruning(const EqualSets &equal_sets,
              || OB_ISNULL(parent_->get_plan()->get_stmt())
              || OB_ISNULL(table_partition_info_)) {
     ret = OB_ERR_UNEXPECTED;
-  } else if (table_partition_info_->get_phy_tbl_location_info().get_partition_cnt() <= 1) {
+  } else if (table_partition_info_->get_access_targets().get_tablet_count() <= 1) {
     can_das_dynamic_part_pruning_ = false;
   } else {
     ObSEArray<ObRawExpr*, 8> part_keys;
@@ -6751,6 +6758,24 @@ int FunctionTablePath::estimate_cost()
   op_cost_ = 1.0;
   cost_ = 1.0;
   return  ret;
+}
+
+int FileTablePath::assign(const FileTablePath &other, common::ObIAllocator *allocator)
+{
+  int ret = OB_SUCCESS;
+  if (OB_FAIL(Path::assign(other, allocator))) {
+    LOG_WARN("failed to deep copy file table path", K(ret));
+  } else {
+    table_id_ = other.table_id_;
+  }
+  return ret;
+}
+
+int FileTablePath::estimate_cost()
+{
+  op_cost_ = 1.0;
+  cost_ = 1.0;
+  return OB_SUCCESS;
 }
 
 int JsonTablePath::assign(const JsonTablePath &other, common::ObIAllocator *allocator)
@@ -7151,9 +7176,9 @@ int JoinPath::compute_join_path_plan_type()
         ObPhyPlanType::OB_PHY_PLAN_DISTRIBUTED == right_path_->phy_plan_type_) {
       phy_plan_type_ = ObPhyPlanType::OB_PHY_PLAN_DISTRIBUTED;
     }
-    if (ObPhyPlanType::OB_PHY_PLAN_UNCERTAIN == left_path_->location_type_ ||
-        ObPhyPlanType::OB_PHY_PLAN_UNCERTAIN == right_path_->location_type_) {
-      location_type_ = ObPhyPlanType::OB_PHY_PLAN_UNCERTAIN;
+    if (ObPhyPlanType::OB_PHY_PLAN_UNCERTAIN == left_path_->access_shape_ ||
+        ObPhyPlanType::OB_PHY_PLAN_UNCERTAIN == right_path_->access_shape_) {
+      access_shape_ = ObPhyPlanType::OB_PHY_PLAN_UNCERTAIN;
     }
   }
   return ret;
@@ -7350,7 +7375,7 @@ int JoinPath::compute_join_path_parallel_info(const Path *left_path,
       available_parallel = inherit_child->available_parallel_;
       const ObShardingInfo *sharding = NULL;
       int64_t part_cnt = 0;
-      if (OB_ISNULL(sharding = inherit_child->try_get_sharding_with_table_location())
+      if (OB_ISNULL(sharding = inherit_child->try_get_sharding_with_access_targets())
           || OB_UNLIKELY((part_cnt = sharding->get_part_cnt()) <= 0)) {
         ret = OB_ERR_UNEXPECTED;
       } else {
@@ -7877,7 +7902,7 @@ int JoinPath::cost_nest_loop_join(int64_t join_parallel,
     } else {
       left_rows = ObJoinOrder::calc_single_parallel_rows(left_rows, in_parallel);
       if (NULL != right_path_->get_sharding() &&
-          NULL != right_path_->get_sharding()->get_phy_table_location_info()) {
+          NULL != right_path_->get_sharding()->get_access_targets()) {
         right_part_cnt = right_path_->get_sharding()->get_part_cnt();
       }
       right_rows /= right_part_cnt;
@@ -8171,7 +8196,7 @@ void JoinPath::reuse()
   weak_sharding_.reuse();
   exchange_allocated_ = false;
   phy_plan_type_ = ObPhyPlanType::OB_PHY_PLAN_UNINITIALIZED;
-  location_type_ = ObPhyPlanType::OB_PHY_PLAN_UNINITIALIZED;
+  access_shape_ = ObPhyPlanType::OB_PHY_PLAN_UNINITIALIZED;
   contain_fake_cte_ = false;
   contain_pw_merge_op_ = false;
   contain_das_op_ = false;
@@ -8331,6 +8356,8 @@ int ObJoinOrder::init_base_join_order(const TableItem *table_item)
       set_type(FAKE_CTE_TABLE_ACCESS);
     } else if (table_item->is_function_table()) {
       set_type(FUNCTION_TABLE_ACCESS);
+    } else if (table_item->is_file_table()) {
+      set_type(FILE_TABLE_ACCESS);
     } else if (table_item->is_json_table()) {
       set_type(JSON_TABLE_ACCESS);
     } else if (table_item->is_values_table()) {
@@ -8351,6 +8378,8 @@ int ObJoinOrder::generate_base_paths()
     ret = generate_cte_table_paths();
   } else if (FUNCTION_TABLE_ACCESS == get_type()) {
     ret = generate_function_table_paths();
+  } else if (FILE_TABLE_ACCESS == get_type()) {
+    ret = generate_file_table_paths();
   } else if (JSON_TABLE_ACCESS == get_type()) {
     ret = generate_json_table_paths();
   } else if (TEMP_TABLE_ACCESS == get_type()) {
@@ -8411,7 +8440,6 @@ int ObJoinOrder::generate_json_table_paths()
     ObSEArray<ObExecParamRawExpr *, 4> nl_params;
     ObRawExpr* default_expr = NULL;
     ObArray<ColumnItem> column_items;
-    // magic number ? todo refine this
     output_rows_ = 199;
     output_row_size_ = 199;
     json_path->strong_sharding_ = get_plan()->get_optimizer_context().get_match_all_sharding();
@@ -8542,6 +8570,54 @@ int ObJoinOrder::generate_function_table_paths()
     } else if (OB_FAIL(create_plan_for_path_with_subq(func_path))) {
     } else if (OB_FAIL(add_path(func_path))) {
     } else { /*do nothing*/ }
+  }
+  return ret;
+}
+
+int ObJoinOrder::generate_file_table_paths()
+{
+  int ret = OB_SUCCESS;
+  FileTablePath *file_path = nullptr;
+  const ObDMLStmt *stmt = nullptr;
+  const TableItem *table_item = nullptr;
+  if (OB_ISNULL(get_plan()) || OB_ISNULL(stmt = get_plan()->get_stmt()) || OB_ISNULL(allocator_)) {
+    ret = OB_INVALID_ARGUMENT;
+    LOG_WARN("get unexpected null", K(ret), KP(get_plan()), KP(stmt), KP(allocator_));
+  } else if (OB_ISNULL(table_item = stmt->get_table_item_by_id(table_id_))
+             || !table_item->is_file_table()
+             || OB_ISNULL(table_item->file_table_def_)) {
+    ret = OB_ERR_UNEXPECTED;
+    LOG_WARN("invalid file table item", K(ret), K(table_id_), KP(table_item));
+  } else if (OB_ISNULL(file_path = static_cast<FileTablePath *>(
+                         allocator_->alloc(sizeof(FileTablePath))))) {
+    ret = OB_ALLOCATE_MEMORY_FAILED;
+    LOG_WARN("failed to allocate file table path", K(ret));
+  } else {
+    file_path = new (file_path) FileTablePath();
+    file_path->table_id_ = table_id_;
+    file_path->parent_ = this;
+    output_rows_ = std::max<int64_t>(1, table_item->file_table_def_->estimated_rows_);
+    output_row_size_ = 0;
+    for (int64_t i = 0; i < table_item->file_table_def_->columns_.count(); ++i) {
+      output_row_size_ += std::max<int64_t>(8, table_item->file_table_def_->columns_.at(i).max_length_);
+    }
+    file_path->strong_sharding_ = get_plan()->get_optimizer_context().get_match_all_sharding();
+    if (OB_FAIL(file_path->set_parallel_info_for_match_all())) {
+      LOG_WARN("failed to set file path parallel info", K(ret));
+    } else if (OB_FAIL(ObOptimizerUtil::classify_subquery_exprs(get_restrict_infos(),
+                                                                file_path->subquery_exprs_,
+                                                                file_path->filter_,
+                                                                false))) {
+      LOG_WARN("failed to classify file table filters", K(ret));
+    } else if (OB_FAIL(file_path->estimate_cost())) {
+      LOG_WARN("failed to estimate file table cost", K(ret));
+    } else if (OB_FAIL(file_path->compute_pipeline_info())) {
+      LOG_WARN("failed to compute file table pipeline info", K(ret));
+    } else if (OB_FAIL(create_plan_for_path_with_subq(file_path))) {
+      LOG_WARN("failed to create file table plan with subquery", K(ret));
+    } else if (OB_FAIL(add_path(file_path))) {
+      LOG_WARN("failed to add file table path", K(ret));
+    }
   }
   return ret;
 }
@@ -8763,7 +8839,7 @@ int ObJoinOrder::compute_base_table_property(uint64_t table_id,
                                                       get_output_equal_sets(),
                                                       get_output_const_exprs(),
                                                       is_at_most_one_row_))) {
-  } else if (OB_FAIL(compute_table_location(table_id,
+  } else if (OB_FAIL(compute_access_plan(table_id,
                                             ref_table_id,
                                             false,
                                             table_partition_info_))) {
@@ -9139,7 +9215,7 @@ int ObJoinOrder::compute_subquery_path_property(const uint64_t table_id,
       path->is_range_order_ = root->get_is_range_order();
       path->exchange_allocated_ = is_temp_table_path ? false : root->is_exchange_allocated();
       path->phy_plan_type_ = root->get_phy_plan_type();
-      path->location_type_ = root->get_location_type();
+      path->access_shape_ = root->get_access_shape();
       path->contain_fake_cte_ = root->get_contains_fake_cte();
       path->contain_pw_merge_op_ = root->get_contains_pw_merge_op();
       path->contain_das_op_ = root->get_contains_das_op();
@@ -10376,8 +10452,8 @@ int ObJoinOrder::get_distributed_join_method(Path &left_path,
   // check if match extended partition wise join
   if (OB_SUCC(ret) && (distributed_methods & DIST_EXT_PARTITION_WISE)) {
     OPT_TRACE("check extended partition wise method");
-    if (!left_sharding->is_distributed_without_table_location_with_partitioning() ||
-        !right_sharding->is_distributed_without_table_location_with_partitioning()) {
+    if (!left_sharding->is_partitioned_multi_tablet_without_targets() ||
+        !right_sharding->is_partitioned_multi_tablet_without_targets()) {
       distributed_methods &= ~DIST_EXT_PARTITION_WISE;
       is_ext_partition_wise = false;
       OPT_TRACE("sharding is not expected, will not use extended partition wise");
@@ -10434,7 +10510,7 @@ int ObJoinOrder::get_distributed_join_method(Path &left_path,
     if (NULL == right_path.get_strong_sharding()) {
       OPT_TRACE("strong sharding of right path is null, not use partition hash local");
       distributed_methods &= ~DIST_PARTITION_HASH_LOCAL;
-    } else if (!right_path.get_sharding()->is_distributed_with_table_location_and_partitioning()
+    } else if (!right_path.get_sharding()->is_partitioned_multi_tablet_with_targets()
                || !is_right_match_repart) {
       OPT_TRACE("right path not meet repart, not use partition hash local");
       distributed_methods &= ~DIST_PARTITION_HASH_LOCAL;
@@ -10461,7 +10537,7 @@ int ObJoinOrder::get_distributed_join_method(Path &left_path,
     } else if (NULL == right_path.get_strong_sharding()) {
       OPT_TRACE("strong sharding of right path is null, not use partition none");
       distributed_methods &= ~DIST_PARTITION_NONE;
-    } else if (!right_path.get_sharding()->is_distributed_with_table_location_and_partitioning()
+    } else if (!right_path.get_sharding()->is_partitioned_multi_tablet_with_targets()
                || !is_right_match_repart) {
       OPT_TRACE("right path not meet repart, not use partition none");
       distributed_methods &= ~DIST_PARTITION_NONE;
@@ -10480,7 +10556,7 @@ int ObJoinOrder::get_distributed_join_method(Path &left_path,
     if (NULL == right_path.get_strong_sharding()) {
       OPT_TRACE("strong sharding of right path is null, not use hash none");
       distributed_methods &= ~DIST_HASH_NONE;
-    } else if (!right_sharding->is_distributed_without_table_location_with_partitioning() ||
+    } else if (!right_sharding->is_partitioned_multi_tablet_without_targets() ||
                !is_right_match_repart) {
       OPT_TRACE("plan will not use hash none method");
       distributed_methods &= ~DIST_HASH_NONE;
@@ -10494,7 +10570,7 @@ int ObJoinOrder::get_distributed_join_method(Path &left_path,
     if (NULL == left_path.get_strong_sharding()) {
       OPT_TRACE("strong sharding of left path is null, not use hash local partition");
       distributed_methods &= ~DIST_HASH_LOCAL_PARTITION;
-    } else if (!left_path.get_sharding()->is_distributed_with_table_location_and_partitioning()
+    } else if (!left_path.get_sharding()->is_partitioned_multi_tablet_with_targets()
                || !is_left_match_repart) {
       OPT_TRACE("left path not meet repart, not use hash local partition");
       distributed_methods &= ~DIST_HASH_LOCAL_PARTITION;
@@ -10520,7 +10596,7 @@ int ObJoinOrder::get_distributed_join_method(Path &left_path,
     } else if (NULL == left_path.get_strong_sharding()) {
       OPT_TRACE("strong sharding of left path is null, not use none partition");
       distributed_methods &= ~DIST_NONE_PARTITION;
-    } else if (!left_path.get_sharding()->is_distributed_with_table_location_and_partitioning()
+    } else if (!left_path.get_sharding()->is_partitioned_multi_tablet_with_targets()
                || !is_left_match_repart) {
       OPT_TRACE("left path not meet repart, not use none partition");
       distributed_methods &= ~DIST_NONE_PARTITION;
@@ -10538,7 +10614,7 @@ int ObJoinOrder::get_distributed_join_method(Path &left_path,
     if (NULL == left_path.get_strong_sharding()) {
       OPT_TRACE("strong sharding of left path is null, not use none hash");
       distributed_methods &= ~DIST_NONE_HASH;
-    } else if (!left_sharding->is_distributed_without_table_location_with_partitioning() ||
+    } else if (!left_sharding->is_partitioned_multi_tablet_without_targets() ||
                !is_left_match_repart) {
       OPT_TRACE("plan will not use none hash method");
       distributed_methods &= ~DIST_NONE_HASH;
@@ -10553,7 +10629,7 @@ int ObJoinOrder::get_distributed_join_method(Path &left_path,
       OPT_TRACE("strong sharding of right path is null, not use broadcast hash local");
       distributed_methods &= ~DIST_BROADCAST_HASH_LOCAL;
     } else if (!force_slave_mapping || !is_right_match_repart ||
-        !right_path.get_sharding()->is_distributed_with_table_location_and_partitioning()) {
+        !right_path.get_sharding()->is_partitioned_multi_tablet_with_targets()) {
       OPT_TRACE("right path not meet repart, prune broadcast hash local method");
       distributed_methods &= ~DIST_BROADCAST_HASH_LOCAL;
     } else {
@@ -10571,7 +10647,7 @@ int ObJoinOrder::get_distributed_join_method(Path &left_path,
       OPT_TRACE("strong sharding of left path is null, not use hash local broadcast");
       distributed_methods &= ~DIST_HASH_LOCAL_BROADCAST;
     } else if (!force_slave_mapping || !is_left_match_repart ||
-        !left_path.get_sharding()->is_distributed_with_table_location_and_partitioning()) {
+        !left_path.get_sharding()->is_partitioned_multi_tablet_with_targets()) {
       OPT_TRACE("left path not meet repart, prune hash local broadcast method");
       distributed_methods &= ~DIST_HASH_LOCAL_BROADCAST;
     } else {
@@ -13148,7 +13224,7 @@ int ObJoinOrder::compute_table_meta_info(const uint64_t table_id,
     table_meta_info_.table_column_count_ = table_schema->get_column_count();
     table_meta_info_.micro_block_size_ = table_schema->get_block_size();
     table_meta_info_.part_count_ =
-        table_partition_info_->get_phy_tbl_location_info().get_phy_part_loc_info_list().count();
+        table_partition_info_->get_access_targets().get_tablets().count();
     table_meta_info_.schema_version_ = table_schema->get_schema_version();
   }
   if (OB_SUCC(ret)) {
@@ -13194,7 +13270,7 @@ int ObJoinOrder::fill_path_index_meta_info_for_one_ap(AccessPath *access_path)
 
     ObIndexMetaInfo &index_meta_info = access_path->est_cost_info_.index_meta_info_;
     index_meta_info.index_part_count_ =
-        access_path->table_partition_info_->get_phy_tbl_location_info().get_partition_cnt();
+        access_path->table_partition_info_->get_access_targets().get_tablet_count();
     index_meta_info.index_micro_block_size_ = table_meta_info_.micro_block_size_;
     index_meta_info.index_column_count_ = table_meta_info_.table_column_count_;
     index_meta_info.index_part_size_ = table_meta_info_.part_size_;
@@ -13534,12 +13610,12 @@ int ObJoinOrder::init_est_sel_info_for_access_path(const uint64_t table_id,
     ObSEArray<ObTabletID, 64> all_used_tablet_id;
     ObSEArray<int64_t, 10> table_stat_part_ids;
     ObSEArray<int64_t, 10> hist_stat_part_ids;
-    const ObCandiTabletLocIArray &part_loc_info_array =
-              table_partition_info_->get_phy_tbl_location_info().get_phy_part_loc_info_list();
-    for (int64_t i = 0; OB_SUCC(ret) && i < part_loc_info_array.count(); ++i) {
-      const ObOptTabletLoc &part_loc = part_loc_info_array.at(i).get_partition_location();
-      if (OB_FAIL(all_used_part_id.push_back(part_loc.get_partition_id()))) {
-      } else if (OB_FAIL(all_used_tablet_id.push_back(part_loc.get_tablet_id()))) {
+    const TabletAccessTargetIArray &tablet_accesses =
+              table_partition_info_->get_access_targets().get_tablets();
+    for (int64_t i = 0; OB_SUCC(ret) && i < tablet_accesses.count(); ++i) {
+      const TabletAccessTarget &tablet_target = tablet_accesses.at(i);
+      if (OB_FAIL(all_used_part_id.push_back(tablet_target.get_partition_id()))) {
+      } else if (OB_FAIL(all_used_tablet_id.push_back(tablet_target.get_tablet_id()))) {
       }
     }
     if (OB_SUCC(ret)) {
@@ -13632,13 +13708,13 @@ int ObJoinOrder::init_est_sel_info_for_access_path(const uint64_t table_id,
   return ret;
 }
 
-int ObJoinOrder::get_index_partition_ids(const ObCandiTabletLocIArray &part_loc_info_array,
+int ObJoinOrder::get_index_partition_ids(const TabletAccessTargetIArray &tablet_accesses,
                                          const share::schema::ObTableSchema &table_schema,
                                          const share::schema::ObTableSchema &index_schema,
                                          ObIArray<int64_t> &index_part_ids)
 {
   int ret = OB_SUCCESS;
-  if (part_loc_info_array.count() == table_schema.get_all_part_num()) {
+  if (tablet_accesses.count() == table_schema.get_all_part_num()) {
     // full table
     ObArray<ObTabletID> dummy;
     ObArray<ObObjectID> tmp_part_ids;
@@ -13649,9 +13725,9 @@ int ObJoinOrder::get_index_partition_ids(const ObCandiTabletLocIArray &part_loc_
     ObArray<int64_t> table_part_ids;
     ObArray<int64_t> part_idx;
     ObArray<int64_t> subpart_idx;
-    for (int64_t i = 0; OB_SUCC(ret) && i < part_loc_info_array.count(); ++i) {
-      const ObOptTabletLoc &part_loc = part_loc_info_array.at(i).get_partition_location();
-      if (OB_FAIL(table_part_ids.push_back(part_loc.get_partition_id()))) {
+    for (int64_t i = 0; OB_SUCC(ret) && i < tablet_accesses.count(); ++i) {
+      const TabletAccessTarget &tablet_target = tablet_accesses.at(i);
+      if (OB_FAIL(table_part_ids.push_back(tablet_target.get_partition_id()))) {
       }
     }
     if (FAILEDx(table_schema.get_part_idx_by_part_id(table_part_ids, part_idx, subpart_idx))) {
@@ -13693,19 +13769,19 @@ int ObJoinOrder::init_est_info_for_index(const uint64_t table_id,
   } else {
     ObSEArray<int64_t, 64> all_used_part_id;
     ObSEArray<int64_t, 64> table_stat_part_ids;
-    const ObCandiTabletLocIArray &part_loc_info_array =
-              table_partition_info->get_phy_tbl_location_info().get_phy_part_loc_info_list();
+    const TabletAccessTargetIArray &tablet_accesses =
+              table_partition_info->get_access_targets().get_tablets();
 
     if (index_meta_info.is_global_index_ || is_virtual_table(index_meta_info.ref_table_id_)) {
-      for (int64_t i = 0; OB_SUCC(ret) && i < part_loc_info_array.count(); ++i) {
-        const ObOptTabletLoc &part_loc = part_loc_info_array.at(i).get_partition_location();
-        if (OB_FAIL(all_used_part_id.push_back(part_loc.get_partition_id()))) {
+      for (int64_t i = 0; OB_SUCC(ret) && i < tablet_accesses.count(); ++i) {
+        const TabletAccessTarget &tablet_target = tablet_accesses.at(i);
+        if (OB_FAIL(all_used_part_id.push_back(tablet_target.get_partition_id()))) {
         }
       }
     } else if (!index_schema.is_partitioned_table()) {
       if (OB_FAIL(all_used_part_id.push_back(index_id))) {
       }
-    } else if (OB_FAIL(get_index_partition_ids(part_loc_info_array,
+    } else if (OB_FAIL(get_index_partition_ids(tablet_accesses,
                                                table_schema,
                                                index_schema,
                                                all_used_part_id))) {
@@ -15396,6 +15472,20 @@ int ObJoinOrder::copy_path(const Path& src_path, Path* &dst_path)
         dst_path = new_func_path;
       }
     }
+  } else if (src_path.is_file_table_path()) {
+    const FileTablePath &file_path = static_cast<const FileTablePath &>(src_path);
+    FileTablePath *new_file_path = nullptr;
+    if (OB_ISNULL(new_file_path = static_cast<FileTablePath *>(allocator_->alloc(sizeof(FileTablePath))))) {
+      ret = OB_ALLOCATE_MEMORY_FAILED;
+      LOG_ERROR("failed to allocate a FileTablePath", K(ret));
+    } else {
+      new_file_path = new (new_file_path) FileTablePath();
+      if (OB_FAIL(new_file_path->assign(file_path, allocator_))) {
+        LOG_WARN("failed to assign file table path", K(ret));
+      } else {
+        dst_path = new_file_path;
+      }
+    }
   } else if (src_path.is_json_table_path()) {
     const JsonTablePath &json_table_path = static_cast<const JsonTablePath&>(src_path);
     JsonTablePath *new_jt_path = NULL;
@@ -16208,6 +16298,30 @@ int ObJoinOrder::get_vector_index_tid_from_expr(ObSqlSchemaGuard *schema_guard,
     } else if (vector_index_match && has_aggr) {
       vector_index_match = false;
     } else if (!vector_index_match) {
+      // this table does not own the vector column; nothing to match here
+    } else if (is_local_vec_ivf_index(index_type)) {
+      // An ivf rebuild exposes both the old and the new domain index. Resolve
+      // the newest complete generation here so an index that is still being
+      // built does not hide the readable generation it is replacing.
+      ObVectorIndexAlgorithmType algorithm = ObVectorIndexAlgorithmType::VIAT_IVF_FLAT;
+      uint64_t centroid_tid = OB_INVALID_ID;
+      uint64_t cid_vector_tid = OB_INVALID_ID;
+      uint64_t rowkey_cid_tid = OB_INVALID_ID;
+      uint64_t extra_tid = OB_INVALID_ID;
+      if (is_vec_ivfsq8_index(index_type)) {
+        algorithm = ObVectorIndexAlgorithmType::VIAT_IVF_SQ8;
+      } else if (is_vec_ivfpq_index(index_type)) {
+        algorithm = ObVectorIndexAlgorithmType::VIAT_IVF_PQ;
+      }
+      if (OB_FAIL(ObVectorIndexUtil::get_latest_avaliable_index_tids_for_ivf(
+              schema_guard->get_schema_guard(), *table_schema, vec_col_id, algorithm,
+              centroid_tid, cid_vector_tid, rowkey_cid_tid, extra_tid))) {
+      } else if (OB_INVALID_ID == centroid_tid) {
+        LOG_INFO("no readable ivf index generation", K(ref_table_id), K(vec_col_id));
+        vector_index_match = false;
+      } else {
+        vec_index_tid = centroid_tid;
+      }
     } else if (OB_FAIL(ObVectorIndexUtil::get_vector_index_tid(schema_guard->get_schema_guard(),
                                                                *table_schema,
                                                                index_type,
@@ -16515,7 +16629,7 @@ int ObJoinOrder::init_basic_text_retrieval_info(uint64_t table_id,
   } else if (OB_FAIL(get_plan()->get_stmt()->get_match_expr_on_table(table_id, match_exprs))) {
   } else if (match_exprs.empty()) {
     //do nothing
-  } else if (OB_FAIL(compute_table_location(table_id, ref_table_id, false, partition_info))) {
+  } else if (OB_FAIL(compute_access_plan(table_id, ref_table_id, false, partition_info))) {
   } else if (OB_ISNULL(partition_info)) {
     ret = OB_ERR_UNEXPECTED;
   } else {
@@ -16884,7 +16998,7 @@ int ObJoinOrder::estimate_fts_index_scan(uint64_t table_id,
       if (FAILEDx(tmp_plan_ctx.get_param_store_for_update().assign(plan_ctx->get_param_store()))) {
       } else if (OB_FAIL(tmp_plan_ctx.init_datum_param_store())) {
       } else if (OB_FAIL(index_part_info.assign(*partition_info))) {
-      } else if (OB_FAIL(index_part_info.replace_final_location_key(tmp_exec_ctx, index_id, true))) {
+      } else if (OB_FAIL(index_part_info.replace_access_source(tmp_exec_ctx, index_id, true))) {
       }
       // init table meta info
       table_meta_range.ref_table_id_ = index_id;
@@ -16892,10 +17006,10 @@ int ObJoinOrder::estimate_fts_index_scan(uint64_t table_id,
       table_meta_range.table_column_count_ = index_schema->get_column_count();
       table_meta_range.micro_block_size_ = index_schema->get_block_size();
       table_meta_range.part_count_ =
-          index_part_info.get_phy_tbl_location_info().get_phy_part_loc_info_list().count();
+          index_part_info.get_access_targets().get_tablets().count();
       table_meta_range.schema_version_ = index_schema->get_schema_version();
       if (FAILEDx(ObAccessPathEstimation::storage_estimate_range_rowcount(OPT_CTX,
-                        index_part_info.get_phy_tbl_location_info().get_phy_part_loc_info_list(),
+                        index_part_info.get_access_targets().get_tablets(),
                         false,
                         &ranges,
                         table_meta_range))) {

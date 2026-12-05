@@ -639,7 +639,7 @@ int ObTableModifyOp::inner_open()
   ObSQLSessionInfo *my_session = GET_MY_SESSION(ctx_);
   if (OB_FAIL(init_foreign_key_operation())) {
   } else if (MY_SPEC.plan_->has_nested_sql() && OB_FAIL(open_inner_conn())) {
-  } else if (OB_FAIL(calc_single_table_loc())) {
+  } else if (OB_FAIL(resolve_single_table_access())) {
   } else if (OB_FAIL(check_need_exec_single_row())) {
   } else {
     init_das_dml_ctx();
@@ -844,7 +844,7 @@ int ObTableModifyOp::inner_rescan()
   }
   if (OB_SUCC(ret)) {
     dml_modify_rows_.clear();
-    if (OB_FAIL(calc_single_table_loc())) {
+    if (OB_FAIL(resolve_single_table_access())) {
     }
   }
   return ret;
@@ -864,10 +864,10 @@ int ObTableModifyOp::get_gi_task()
   ObGranuleTaskInfo gi_task_info;
   GIPrepareTaskMap *gi_prepare_map = nullptr;
   ObDASCtx &das_ctx = ctx_.get_das_ctx();
-  ObTableID table_loc_id = OB_INVALID_ID;
+  ObTableID table_ref_id = OB_INVALID_ID;
   ObTableID ref_table_id = OB_INVALID_ID;
   ObTabletID tablet_id;
-  if (OB_FAIL(MY_SPEC.get_single_table_loc_id(table_loc_id, ref_table_id))) {
+  if (OB_FAIL(MY_SPEC.get_single_table_ref_id(table_ref_id, ref_table_id))) {
   } else if (OB_FAIL(ctx_.get_gi_task_map(gi_prepare_map))) {
   } else if (OB_FAIL(gi_prepare_map->get_refactored(MY_SPEC.id_, gi_task_info))) {
     if (ret != OB_HASH_NOT_EXIST) {
@@ -878,34 +878,34 @@ int ObTableModifyOp::get_gi_task()
       iter_end_ = true;
       ret = OB_SUCCESS;
     }
-  } else if (OB_ISNULL(get_input()->table_loc_) &&
-      OB_ISNULL(get_input()->table_loc_ = das_ctx.get_table_loc_by_id(table_loc_id, ref_table_id))) {
+  } else if (OB_ISNULL(get_input()->table_access_) &&
+      OB_ISNULL(get_input()->table_access_ = das_ctx.find_table_access(table_ref_id, ref_table_id))) {
     ret = OB_ERR_UNEXPECTED;
   } else {
-    get_input()->tablet_loc_ = gi_task_info.tablet_loc_;
+    get_input()->tablet_access_ = gi_task_info.tablet_access_;
     LOG_DEBUG("DML operator consume a task", K(ret),
               K(gi_task_info), KPC(get_input()), K(MY_SPEC.id_), K(get_input()));
   }
   return ret;
 }
 
-int ObTableModifyOp::calc_single_table_loc()
+int ObTableModifyOp::resolve_single_table_access()
 {
   int ret = OB_SUCCESS;
   if (!MY_SPEC.use_dist_das_) {
-    ObTableID table_loc_id = OB_INVALID_ID;
+    ObTableID table_ref_id = OB_INVALID_ID;
     ObTableID ref_table_id = OB_INVALID_ID;
     ObDASCtx &das_ctx = ctx_.get_das_ctx();
-    ObDASTableLoc *table_loc = nullptr;
+    DASRuntimeTableAccess *table_access = nullptr;
     if (OB_UNLIKELY(MY_SPEC.gi_above_)) {
       if (OB_FAIL(get_gi_task())) {
       }
-    } else if (OB_FAIL(MY_SPEC.get_single_table_loc_id(table_loc_id, ref_table_id))) {
-    } else if (OB_ISNULL(table_loc = das_ctx.get_table_loc_by_id(table_loc_id, ref_table_id))) {
+    } else if (OB_FAIL(MY_SPEC.get_single_table_ref_id(table_ref_id, ref_table_id))) {
+    } else if (OB_ISNULL(table_access = das_ctx.find_table_access(table_ref_id, ref_table_id))) {
       ret = OB_ERR_UNEXPECTED;
     } else {
-      get_input()->table_loc_ = table_loc;
-      get_input()->tablet_loc_ = table_loc->get_first_tablet_loc();
+      get_input()->table_access_ = table_access;
+      get_input()->tablet_access_ = table_access->get_first_tablet_access();
     }
   }
   return ret;
@@ -989,8 +989,14 @@ int ObTableModifyOp::end_nested_session()
 }
 int ObTableModifyOp::execute_write(const char *sql)
 {
-  int ret = OB_SUCCESS;
   int64_t affected_rows = 0;
+  return execute_write(sql, affected_rows);
+}
+
+int ObTableModifyOp::execute_write(const char *sql, int64_t &affected_rows)
+{
+  int ret = OB_SUCCESS;
+  affected_rows = 0;
   if (OB_ISNULL(inner_conn_)) {
     ret = OB_NOT_INIT;
   } else if (OB_ISNULL(sql)) {
@@ -998,6 +1004,31 @@ int ObTableModifyOp::execute_write(const char *sql)
   } else if (OB_FAIL(inner_conn_->execute_write(sql, affected_rows))) {
   }
   return ret;
+}
+
+bool ObTableModifyOp::need_ai_column_process(const ObDMLBaseCtDef &dml_ctdef) const
+{
+  bool need_process = false;
+  ObSQLSessionInfo *session = ctx_.get_my_session();
+  ObSchemaGetterGuard *schema_guard = OB_ISNULL(ctx_.get_sql_ctx())
+      ? NULL : ctx_.get_sql_ctx()->schema_guard_;
+  const ObTableSchema *table_schema = NULL;
+  if (!dml_ctdef.is_primary_index_
+      || OB_ISNULL(session)
+      || session->is_ai_column_internal_dml()) {
+    // Related-index writes and AI maintenance SQL never enqueue AI tasks.
+  } else if (OB_ISNULL(schema_guard)) {
+    LOG_WARN_RET(OB_ERR_UNEXPECTED, "schema guard is null when checking AI columns",
+                 K(dml_ctdef.das_base_ctdef_.index_tid_));
+  } else if (OB_SUCCESS != schema_guard->get_table_schema(
+                 dml_ctdef.das_base_ctdef_.index_tid_, table_schema)) {
+    LOG_WARN_RET(OB_SCHEMA_ERROR, "failed to get table schema when checking AI columns",
+                 K(dml_ctdef.das_base_ctdef_.index_tid_));
+  } else {
+    need_process = OB_NOT_NULL(table_schema)
+        && table_schema->get_ai_column_schema_count() > 0;
+  }
+  return need_process;
 }
 
 int ObTableModifyOp::execute_read(const char *sql, ObMySQLProxy::MySQLResult &res)

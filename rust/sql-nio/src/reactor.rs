@@ -273,7 +273,13 @@ impl EventLoop {
                     match event.token() {
                         WAKER => {}
                         #[cfg(feature = "native-network")]
-                        LISTENER => self.accept_all(),
+                        LISTENER => {
+                            if let Err(err) = self.accept_all() {
+                                if let Some(listener) = self.listener.as_mut() {
+                                    on_accept_failure(listener, &self.reg, err);
+                                }
+                            }
+                        }
                         #[cfg(all(any(unix, windows), feature = "native-network"))]
                         LOCAL_LISTENER => self.accept_local(),
                         token => {
@@ -451,16 +457,22 @@ impl EventLoop {
     }
 
     #[cfg(feature = "native-network")]
-    pub(crate) fn accept_all(&mut self) {
+    pub(crate) fn accept_all(&mut self) -> std::io::Result<()> {
         loop {
             let listener = match self.listener.as_ref() {
                 Some(listener) => listener,
-                None => return,
+                None => return Ok(()),
             };
             let (sock, _addr) = match listener.accept() {
                 Ok(v) => v,
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(_) => break,
+                // mio rearms the listener when the drain reaches WouldBlock.
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
+                // The pending connection was aborted or reset, or accept was
+                // interrupted.  It is no longer queued, so keep draining.
+                Err(ref e) if is_connection_accept_error(e.kind()) => continue,
+                // A listener error is not a connection error.  Tell the reactor
+                // instead of silently leaving an unrearmed listener behind.
+                Err(err) => return Err(err),
             };
             if sock.set_nodelay(true).is_err() {
                 continue;
@@ -849,6 +861,24 @@ impl EventLoop {
     }
 }
 
+#[cfg(feature = "native-network")]
+fn on_accept_failure(listener: &mut TcpListener, registry: &Registry, err: std::io::Error) {
+    eprintln!("sql-nio: TCP listener accept failed: {err}");
+    // This drain ended before WouldBlock could restore mio's readiness interest.
+    if let Err(err) = registry.reregister(listener, LISTENER, Interest::READABLE) {
+        eprintln!("sql-nio: TCP listener reregister failed: {err}");
+    }
+}
+
+fn is_connection_accept_error(kind: std::io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::ConnectionReset
+    )
+}
+
 #[cfg(all(unix, feature = "native-network"))]
 fn bind_tcp_listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
     use socket2::{Domain, Protocol, SockAddr, Socket, Type};
@@ -869,13 +899,6 @@ fn bind_tcp_listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
 fn bind_tcp_listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
     TcpListener::bind(addr)
 }
-
-pub const NIO_START_OK: i32 = 0;
-pub const NIO_START_EINVAL: i32 = 1;
-pub const NIO_START_EADDR: i32 = 3;
-pub const NIO_START_ECALLBACKS: i32 = 4;
-pub const NIO_START_EIO: i32 = 5;
-pub const NIO_START_ETLS: i32 = 6;
 
 #[cfg(feature = "native-network")]
 fn build_tls_server_config(
@@ -930,14 +953,12 @@ fn write_start_err(out_err: *mut i32, reason: i32) {
 /// `addr` is a valid C string; `handler` is the ObSqlSockHandler* the
 /// ob_sql_sock_handler_on_* shims accept; `out_err` is null or points to
 /// writable i32 storage.
-#[no_mangle]
-pub unsafe extern "C" fn nio_start(
+pub unsafe fn nio_start(
     addr: *const c_char,
-    handler: *mut c_void,
+    handler: *mut ObSqlSockHandler,
     session_size: usize,
     thread_count: usize,
     tls: *const NioTlsConfig,
-    tls_size: usize,
     out_err: *mut i32,
     disable_tcp: c_int,
 ) -> *mut NioReactor {
@@ -948,7 +969,6 @@ pub unsafe extern "C" fn nio_start(
             session_size,
             thread_count,
             tls,
-            tls_size,
             out_err,
             disable_tcp,
             Path::new(LOCAL_RUN_DIR),
@@ -959,11 +979,10 @@ pub unsafe extern "C" fn nio_start(
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn nio_start_in_dir(
     addr: *const c_char,
-    handler: *mut c_void,
+    handler: *mut ObSqlSockHandler,
     session_size: usize,
     thread_count: usize,
     tls: *const NioTlsConfig,
-    tls_size: usize,
     out_err: *mut i32,
     disable_tcp: c_int,
     local_run_dir: &Path,
@@ -972,8 +991,6 @@ pub(crate) unsafe fn nio_start_in_dir(
         || session_size == 0
         || !(1..=MAX_IO_THREADS).contains(&thread_count)
         || !matches!(disable_tcp, 0 | 1)
-        || (tls.is_null() && tls_size != 0)
-        || (!tls.is_null() && tls_size != std::mem::size_of::<NioTlsConfig>())
     {
         write_start_err(out_err, NIO_START_EINVAL);
         return std::ptr::null_mut();
@@ -1273,8 +1290,7 @@ pub(crate) unsafe fn nio_start_in_dir(
 
 /// # Safety
 /// `reactor` is null or a live handle.
-#[no_mangle]
-pub unsafe extern "C" fn nio_get_bound_tcp_port(reactor: *const NioReactor) -> u32 {
+pub unsafe fn nio_get_bound_tcp_port(reactor: *const NioReactor) -> u32 {
     unsafe { reactor.as_ref() }
         .map(|reactor| reactor.bound_tcp_port)
         .unwrap_or(0)
@@ -1282,8 +1298,7 @@ pub unsafe extern "C" fn nio_get_bound_tcp_port(reactor: *const NioReactor) -> u
 
 /// # Safety
 /// `reactor` is null or a live handle.
-#[no_mangle]
-pub unsafe extern "C" fn nio_update_tcp_keepalive_params(
+pub unsafe fn nio_update_tcp_keepalive_params(
     reactor: *mut NioReactor,
     enabled: c_int,
     idle: u32,
@@ -1310,8 +1325,7 @@ pub unsafe extern "C" fn nio_update_tcp_keepalive_params(
 
 /// # Safety
 /// `reactor` is null or a live handle.
-#[no_mangle]
-pub unsafe extern "C" fn nio_stop(reactor: *mut NioReactor) {
+pub unsafe fn nio_stop(reactor: *mut NioReactor) {
     if let Some(e) = unsafe { reactor.as_ref() } {
         if let Some(endpoint) = e.local_endpoint.as_ref() {
             endpoint.remove_once();
@@ -1325,8 +1339,7 @@ pub unsafe extern "C" fn nio_stop(reactor: *mut NioReactor) {
 
 /// # Safety
 /// `reactor` is null or a live handle, used once.
-#[no_mangle]
-pub unsafe extern "C" fn nio_wait_destroy(reactor: *mut NioReactor) {
+pub unsafe fn nio_wait_destroy(reactor: *mut NioReactor) {
     if reactor.is_null() {
         return;
     }
@@ -1337,5 +1350,85 @@ pub unsafe extern "C" fn nio_wait_destroy(reactor: *mut NioReactor) {
     }
     for join in e.joins.drain(..) {
         let _ = join.join();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_connection_accept_error;
+    use std::io::ErrorKind;
+
+    #[cfg(feature = "native-network")]
+    use super::*;
+
+    #[cfg(feature = "native-network")]
+    fn wait_for_listener(poll: &mut Poll) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut events = Events::with_capacity(8);
+        while Instant::now() < deadline {
+            poll.poll(
+                &mut events,
+                Some(deadline.saturating_duration_since(Instant::now())),
+            )
+            .unwrap();
+            if events
+                .iter()
+                .any(|event| event.token() == LISTENER && event.is_readable())
+            {
+                return;
+            }
+        }
+        panic!("listener did not become readable");
+    }
+
+    #[cfg(feature = "native-network")]
+    #[test]
+    fn accept_failure_preserves_listener_and_readiness() {
+        let mut poll = Poll::new().unwrap();
+        let mut listener = TcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        poll.registry()
+            .register(&mut listener, LISTENER, Interest::READABLE)
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let first_client = std::net::TcpStream::connect(addr).unwrap();
+        wait_for_listener(&mut poll);
+
+        on_accept_failure(
+            &mut listener,
+            poll.registry(),
+            std::io::Error::other("injected accept resource failure"),
+        );
+
+        assert_eq!(listener.local_addr().unwrap(), addr);
+        wait_for_listener(&mut poll);
+        let (first_server, _) = listener.accept().unwrap();
+        assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+        drop((first_client, first_server));
+
+        let _second_client = std::net::TcpStream::connect(addr).unwrap();
+        wait_for_listener(&mut poll);
+        let _second_server = listener.accept().unwrap();
+    }
+
+    #[test]
+    fn connection_level_accept_errors_keep_draining() {
+        for kind in [
+            ErrorKind::Interrupted,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::ConnectionReset,
+        ] {
+            assert!(is_connection_accept_error(kind), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn readiness_and_listener_errors_are_not_connection_level() {
+        for kind in [
+            ErrorKind::WouldBlock,
+            ErrorKind::PermissionDenied,
+            ErrorKind::Other,
+        ] {
+            assert!(!is_connection_accept_error(kind), "{kind:?}");
+        }
     }
 }

@@ -237,6 +237,9 @@ private:
                                 const ObIArray<uint64_t> &dml_column_ids,
                                 ObDASDMLBaseCtDef &das_ctdef,
                                 IntFixedArray &row_projector);
+  template<typename ExprType>
+  int set_embedded_vec_datum_flag(const ObIArray<ExprType*> &cur_row,
+                                  ObDASDMLBaseCtDef &das_ctdef);
   int fill_multivalue_extra_info_on_table_param(
                             share::schema::ObSchemaGetterGuard *guard,
                             const ObTableSchema *index_schema,
@@ -361,8 +364,8 @@ private:
                              ObDASScanCtDef &scan_ctdef);
   
   
-  int generate_fk_table_loc_info(uint64_t index_table_id,
-                                 ObDASTableLocMeta &loc_meta,
+  int generate_fk_access_meta(uint64_t index_table_id,
+                                 DASTableAccessMeta &access_meta,
                                  ObTabletID &tablet_id,
                                  bool &is_part_table_);
   
@@ -422,7 +425,7 @@ private:
                                      const IndexDMLInfo &index_dml_info,
                                      ObDASDMLBaseCtDef &das_dml_ctdef);
 private:
-  int generate_table_loc_meta(const IndexDMLInfo &index_dml_info, ObDASTableLocMeta &loc_meta);
+  int generate_table_access_meta(const IndexDMLInfo &index_dml_info, DASTableAccessMeta &access_meta);
 private:
   ObStaticEngineCG &cg_;
 };

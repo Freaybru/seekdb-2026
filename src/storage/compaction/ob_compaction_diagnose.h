@@ -280,9 +280,9 @@ protected:
   int64_t page_size_;
   uint64_t version_; // locked by rwlock_
   uint64_t seq_num_; // locked by lock_
-  char pool_label_[lib::AOBJECT_LABEL_SIZE + 1];
-  char bucket_label_[lib::AOBJECT_LABEL_SIZE + 1];
-  char node_label_[lib::AOBJECT_LABEL_SIZE + 1];
+  char pool_label_[lib::ObLabel::MAX_LENGTH + 1];
+  char bucket_label_[lib::ObLabel::MAX_LENGTH + 1];
+  char node_label_[lib::ObLabel::MAX_LENGTH + 1];
   common::SpinRWLock lock_;
   common::SpinRWLock rwlock_;
   ObFIFOAllocator allocator_;
@@ -791,7 +791,7 @@ int ObDiagnoseInfoParam<int_size, str_size>::fill_comment(char *buf, const int64
       ADD_COMPACTION_INFO_PARAM(buf, buf_len,
                                 OB_DIAGNOSE_INFO_PARAMS[struct_type_].info_type[type].info_str_fmt[i], param_int_[i]);
     }
-    if (OB_DIAGNOSE_INFO_PARAMS[struct_type_].info_type[type].with_comment) {
+    if (str_size > 0 && OB_DIAGNOSE_INFO_PARAMS[struct_type_].info_type[type].with_comment) {
       ObIDiagnoseInfoMgr::add_compaction_info_param(buf, buf_len, comment_);
     }
   }

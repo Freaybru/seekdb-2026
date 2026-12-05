@@ -15,7 +15,7 @@
  */
 
 #define USING_LOG_PREFIX SQL_PC
-#include "config_bridge.h"
+#include "rust/config.h"
 #include "ob_sql_parameterization.h"
 #include "lib/json/ob_json_print_utils.h"
 #include "sql/resolver/ob_resolver_utils.h"
@@ -332,6 +332,10 @@ bool ObSqlParameterization::is_tree_not_param(const ParseNode *tree)
   } else if (T_INTO_LINE_LIST == tree->type_) {
     ret_bool = true;
   } else if (T_INTO_FILE_LIST == tree->type_) {
+    ret_bool = true;
+  } else if (T_FILE_SCAN_TABLE == tree->type_ || T_FILE_LIST_TABLE == tree->type_
+             || (T_INTO_OUTFILE == tree->type_ && 2 == tree->num_child_)) {
+    // File paths and options determine the schema and format during resolution.
     ret_bool = true;
   } else if (T_EXTERNAL_FILE_FORMAT == tree->type_) {
     ret_bool = true;

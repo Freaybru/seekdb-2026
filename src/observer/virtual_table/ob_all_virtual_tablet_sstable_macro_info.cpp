@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-#include "config_bridge.h"
+#include "rust/config.h"
 #include "ob_all_virtual_tablet_sstable_macro_info.h"
 #include "share/rc/ob_server_runtime.h"
 #include "storage/meta_mem/ob_storage_meta_mem_mgr.h"
@@ -282,7 +282,7 @@ int ObAllVirtualTabletSSTableMacroInfo::get_macro_info(
         info.occupy_size_ = macro_header.fixed_header_.occupy_size_;
         info.micro_block_count_ = macro_header.fixed_header_.micro_block_count_;
         info.data_checksum_ = macro_header.fixed_header_.data_checksum_;
-        info.compressor_type_ = macro_header.fixed_header_.compressor_type_;
+        info.compressor_type_ = macro_header.get_compressor_type();
         info.row_store_type_ = static_cast<ObRowStoreType>(macro_header.fixed_header_.row_store_type_);
       }
     }

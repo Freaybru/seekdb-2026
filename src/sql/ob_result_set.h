@@ -17,6 +17,7 @@
 #ifndef OCEANBASE_SQL_OB_RESULT_SET_H
 #define OCEANBASE_SQL_OB_RESULT_SET_H
 #include "share/ob_define.h"
+#include <inttypes.h>
 #include "lib/container/ob_fast_array.h"
 #include "lib/container/ob_array_serialization.h"
 #include "lib/utility/ob_mod_define.h"
@@ -191,8 +192,6 @@ public:
   const common::ObString& get_stmt_ps_sql() const { return ps_sql_; }
   common::ObString& get_stmt_ps_sql() { return ps_sql_; }
   int64_t get_query_string_id() const;
-  void refresh_location_cache_by_errno(bool is_nonblock, int err);
-  void force_refresh_location_cache(bool is_nonblock, int err);
   ////////////////////////////////////////////////////////////////
   // the following methods are used by the ob_sql module internally
   /// add a field columns
@@ -341,6 +340,7 @@ private:
   int open_cmd();
   int open_result();
   int do_open_plan(ObExecContext &ctx);
+  int check_ai_column_tasks_complete(ObPhysicalPlan *physical_plan);
   int do_close_plan(int errcode, ObExecContext &ctx);
   int deal_feedback_info(ObPhysicalPlan *physical_plan, bool is_rollback, ObExecContext &ctx);
   bool transaction_set_violation_and_retry(int &err, int64_t &retry);
@@ -556,9 +556,9 @@ inline void ObResultSet::set_message(const char *message)
 inline void ObResultSet::set_errcode(int code)
 {
   errcode_ = code;
-  //Save the current execution state to determine whether to refresh location
+  //Save the current execution state to determine whether to refresh access
   //and perform other necessary cleanup operations when the statement exits.
-  DAS_CTX(get_exec_context()).save_cur_exec_status(code);
+  DAS_CTX(get_exec_context()).record_access_error(code);
 }
 
 inline int ObResultSet::add_field_column(const common::ObField &field)
@@ -665,19 +665,19 @@ inline int64_t ObResultSet::to_string(char *buf, const int64_t buf_len) const
   common::databuff_printf(buf, buf_len, pos, "stmt_type=%d ", stmt_type_);
   common::databuff_printf(buf, buf_len, pos, "is_with_rows=%c ",
                           this->is_with_rows() ? 'Y' : 'N');
-  common::databuff_printf(buf, buf_len, pos, "affected_rows=%ld ",
+  common::databuff_printf(buf, buf_len, pos, "affected_rows=%" PRId64 " ",
                           affected_rows_);
-  common::databuff_printf(buf, buf_len, pos, "return_rows=%ld ",
+  common::databuff_printf(buf, buf_len, pos, "return_rows=%" PRId64 " ",
                           return_rows_);
-  common::databuff_printf(buf, buf_len, pos, "warning_count=%ld ",
+  common::databuff_printf(buf, buf_len, pos, "warning_count=%" PRId64 " ",
                           warning_count_);
-  common::databuff_printf(buf, buf_len, pos, "field_count=%ld ",
+  common::databuff_printf(buf, buf_len, pos, "field_count=%" PRId64 " ",
                           field_columns_.count());
   common::databuff_printf(buf, buf_len, pos, "message=%s ", message_);
-  common::databuff_printf(buf, buf_len, pos, "stmt_id=%lu ", statement_id_);
+  common::databuff_printf(buf, buf_len, pos, "stmt_id=%" PRIu64 " ", statement_id_);
   common::databuff_printf(buf, buf_len, pos, "stmt_name=%.*s ",
                           statement_name_.length(), statement_name_.ptr());
-  common::databuff_printf(buf, buf_len, pos, "sql_id=%lu ", sql_id_);
+  common::databuff_printf(buf, buf_len, pos, "sql_id=%" PRIu64 " ", sql_id_);
   return pos;
 }
 

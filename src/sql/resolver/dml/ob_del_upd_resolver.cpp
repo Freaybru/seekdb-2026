@@ -24,6 +24,7 @@
 #include "sql/parser/parse_malloc.h"
 #include "query/vector/ob_vector_index_util.h"
 #include "sql/das/ob_domain_id.h"
+#include "share/schema/ob_ai_column_schema.h"
 
 namespace oceanbase
 {
@@ -33,6 +34,51 @@ using namespace share::schema;
 using namespace pl;
 namespace sql
 {
+
+namespace
+{
+
+// A direct column-to-itself assignment does not change an AI input. Do not
+// simplify casts, generated values or arbitrary expressions here.
+int classify_ai_dependency_assignment(const ObDMLStmt &stmt,
+                                      const ObIArray<ObAssignment> &assigns,
+                                      const uint64_t table_id,
+                                      const uint64_t base_column_id,
+                                      bool &assigned,
+                                      bool &changed)
+{
+  int ret = OB_SUCCESS;
+  assigned = false;
+  changed = false;
+  for (int64_t i = 0; OB_SUCC(ret) && !changed && i < assigns.count(); ++i) {
+    const ObAssignment &assignment = assigns.at(i);
+    const ObColumnRefRawExpr *target = assignment.column_expr_;
+    const ColumnItem *item = nullptr;
+    if (OB_ISNULL(target)
+        || OB_ISNULL(item = stmt.get_column_item_by_id(target->get_table_id(), target->get_column_id()))) {
+      ret = OB_ERR_UNEXPECTED;
+    } else if (target->get_table_id() == table_id && item->base_cid_ == base_column_id) {
+      assigned = true;
+      const ObRawExpr *value = assignment.expr_;
+      // UPDATE wraps its RHS in an internal conversion to the target column.
+      // It is identity for that exact source column; do not unwrap SQL casts.
+      if (OB_NOT_NULL(value) && T_FUN_COLUMN_CONV == value->get_expr_type()
+          && value->get_param_count() > 4) {
+        value = value->get_param_expr(4);
+      }
+      if (OB_ISNULL(value) || !value->is_column_ref_expr()) {
+        changed = true;
+      } else {
+        const auto *source = static_cast<const ObColumnRefRawExpr *>(value);
+        changed = source->get_table_id() != target->get_table_id()
+            || source->get_column_id() != target->get_column_id();
+      }
+    }
+  }
+  return ret;
+}
+
+} // namespace
 
 int ObTableAssignment::expand_expr(ObRawExprFactory &expr_factory,
                                    const ObIArray<ObAssignment> &assigns,
@@ -96,6 +142,12 @@ int ObDelUpdResolver::resolve_assignments(const ParseNode &parse_node,
       } else if (OB_ISNULL(table = stmt->get_table_item_by_id(
                                ref_expr->get_table_id()))) {
         ret = OB_ERR_UNEXPECTED;
+        LOG_WARN("get table item failed", K(*ref_expr), K(ret));
+      } else if (ref_expr->is_ai_column()
+                 && !(session_info_->is_inner()
+                      && session_info_->is_ai_column_internal_dml())) {
+        ret = OB_NOT_SUPPORTED;
+        LOG_USER_ERROR(OB_NOT_SUPPORTED, "directly writing an AI column");
       } else {
         const bool is_updatable_generated_table = (table->is_generated_table() || table->is_temp_table())
             && table->is_view_table_;
@@ -518,11 +570,92 @@ int ObDelUpdResolver::resolve_additional_assignments(ObIArray<ObTableAssignment>
                                                                  assigns.at(i).assignments_,
                                                                  update_with_vector_index))) {
     } else {
+      // AI result invalidation is part of the user's original UPDATE.  Add the
+      // result column and its three hidden bookkeeping columns to the UPDATE
+      // ctdef so storage and every related index see one atomic row change.
+      // AI-owned worker writes are excluded: they publish READY results and
+      // must not recursively turn the row back into PENDING.
+      ObSEArray<const ObAIColumnSchema *, 4> affected_ai_columns;
+      bool ai_rowkey_assigned = false;
+      if (!session_info_->is_ai_column_internal_dml()
+          && table_schema->get_ai_column_schema_count() > 0) {
+        ObArray<uint64_t> rowkey_ids;
+        if (OB_FAIL(table_schema->get_rowkey_info().get_column_ids(rowkey_ids))) {
+          LOG_WARN("failed to get rowkey columns for AI assignment", K(ret),
+                   KPC(table_schema));
+        }
+        for (int64_t j = 0; OB_SUCC(ret) && !ai_rowkey_assigned
+                && j < rowkey_ids.count(); ++j) {
+          bool assigned = false;
+          if (OB_FAIL(classify_ai_dependency_assignment(
+                  *stmt, assigns.at(i).assignments_, table_item->table_id_,
+                  rowkey_ids.at(j), assigned, ai_rowkey_assigned))) {
+            LOG_WARN("failed to check AI rowkey assignment", K(ret), K(j));
+          }
+        }
+        for (int64_t j = 0; OB_SUCC(ret)
+                && j < table_schema->get_ai_column_schema_count(); ++j) {
+          const ObAIColumnSchema *ai_schema =
+              table_schema->get_ai_column_schema_by_idx(j);
+          bool affected = trigger_exist || ai_rowkey_assigned;
+          if (OB_ISNULL(ai_schema)) {
+            ret = OB_ERR_UNEXPECTED;
+            LOG_WARN("AI column schema is null", K(ret), K(j));
+          }
+          for (int64_t k = 0; OB_SUCC(ret) && !affected
+                  && k < ai_schema->get_dependency_column_ids().count(); ++k) {
+            const uint64_t dependency_id = ai_schema->get_dependency_column_ids().at(k);
+            const ObColumnSchemaV2 *dependency = table_schema->get_column_schema(dependency_id);
+            bool assigned = false;
+            if (OB_ISNULL(dependency)) {
+              ret = OB_SCHEMA_ERROR;
+            } else if (OB_FAIL(classify_ai_dependency_assignment(
+                           *stmt, assigns.at(i).assignments_, table_item->table_id_,
+                           dependency_id, assigned, affected))) {
+              LOG_WARN("failed to check AI dependency assignment", K(ret), K(dependency_id));
+            } else if (!assigned && OB_FAIL(check_need_assignment(
+                           assigns.at(i).assignments_, table_item->table_id_,
+                           trigger_exist, *dependency, affected))) {
+              LOG_WARN("failed to check implicit AI dependency assignment", K(ret), K(dependency_id));
+            }
+          }
+          if (OB_SUCC(ret)
+              && OB_INVALID_ID != session_info_->get_ai_column_backfill_column_id()) {
+            affected = ai_schema->get_column_id() == session_info_->get_ai_column_backfill_column_id();
+          }
+          if (OB_SUCC(ret) && affected
+              && OB_FAIL(affected_ai_columns.push_back(ai_schema))) {
+            LOG_WARN("failed to collect affected AI column", K(ret), K(j));
+          }
+        }
+      }
+      // AI invalidation implicitly assigns NULL to the result column.  Feed
+      // that assignment into the existing vector-index decision before VID
+      // columns are generated, exactly as an explicit vector update does.
+      for (int64_t j = 0; OB_SUCC(ret) && !update_with_vector_index
+              && j < affected_ai_columns.count(); ++j) {
+        ObIndexType ai_index_type = INDEX_TYPE_MAX;
+        if (OB_FAIL(ObVectorIndexUtil::check_column_has_vector_index(
+                *table_schema, *schema_guard,
+                affected_ai_columns.at(j)->get_column_id(),
+                update_with_vector_index, ai_index_type))) {
+          LOG_WARN("failed to check AI column vector index", K(ret), K(j),
+                   "column_id", affected_ai_columns.at(j)->get_column_id());
+        }
+      }
       for (ObTableSchema::const_column_iterator iter = table_schema->column_begin();
           (OB_SUCCESS == ret && iter != table_schema->column_end()); ++iter) {
         ColumnItem *col_item = NULL;
         ObColumnSchemaV2 *column_schema = *iter;
         bool need_assigned = false;
+        const ObAIColumnSchema *affected_ai_schema = NULL;
+        enum ObAIImplicitColumnKind {
+          AI_IMPLICIT_COLUMN_NONE = 0,
+          AI_IMPLICIT_COLUMN_VALUE,
+          AI_IMPLICIT_COLUMN_STATE,
+          AI_IMPLICIT_COLUMN_REQUEST,
+          AI_IMPLICIT_COLUMN_RESULT_SPEC
+        } ai_column_kind = AI_IMPLICIT_COLUMN_NONE;
         uint64_t column_id = OB_INVALID_ID;
         if (NULL == column_schema) {
           ret = OB_ERR_UNEXPECTED;
@@ -534,6 +667,29 @@ int ObDelUpdResolver::resolve_additional_assignments(ObIArray<ObTableAssignment>
                                                  trigger_exist,
                                                  *column_schema,
                                                  need_assigned))) {
+          LOG_WARN("fail to check assignment exist", KPC(table_item), K(column_id));
+        } else {
+          for (int64_t j = 0; OB_ISNULL(affected_ai_schema)
+                  && j < affected_ai_columns.count(); ++j) {
+            const ObAIColumnSchema *ai_schema = affected_ai_columns.at(j);
+            if (column_id == ai_schema->get_column_id()) {
+              affected_ai_schema = ai_schema;
+              ai_column_kind = AI_IMPLICIT_COLUMN_VALUE;
+            } else if (column_id == ai_schema->get_state_column_id()) {
+              affected_ai_schema = ai_schema;
+              ai_column_kind = AI_IMPLICIT_COLUMN_STATE;
+            } else if (column_id == ai_schema->get_request_column_id()) {
+              affected_ai_schema = ai_schema;
+              ai_column_kind = AI_IMPLICIT_COLUMN_REQUEST;
+            } else if (column_id == ai_schema->get_result_spec_column_id()) {
+              affected_ai_schema = ai_schema;
+              ai_column_kind = AI_IMPLICIT_COLUMN_RESULT_SPEC;
+            }
+          }
+          need_assigned = need_assigned || OB_NOT_NULL(affected_ai_schema);
+        }
+        if (OB_FAIL(ret)) {
+          // do nothing
         } else if (FALSE_IT(need_assigned = need_assigned || 
                                             ((column_schema->is_vec_hnsw_vid_column() ||
                                               column_schema->is_vec_ivf_center_id_column()) && 
@@ -562,6 +718,34 @@ int ObDelUpdResolver::resolve_additional_assignments(ObIArray<ObTableAssignment>
               if (OB_FAIL(copy_schema_expr(*params_.expr_factory_,
                                            col_item->expr_->get_dependant_expr(),
                                            assignment.expr_))) {
+              }
+            } else if (AI_IMPLICIT_COLUMN_VALUE == ai_column_kind
+                       || AI_IMPLICIT_COLUMN_REQUEST == ai_column_kind) {
+              if (OB_FAIL(ObRawExprUtils::build_null_expr(
+                      *params_.expr_factory_, assignment.expr_))) {
+                LOG_WARN("failed to build AI null assignment", K(ret),
+                         K(column_id), K(ai_column_kind));
+              }
+            } else if (AI_IMPLICIT_COLUMN_STATE == ai_column_kind) {
+              ObConstRawExpr *state_expr = NULL;
+              if (OB_FAIL(ObRawExprUtils::build_const_int_expr(
+                      *params_.expr_factory_, ObTinyIntType,
+                      static_cast<int64_t>(AI_COLUMN_VALUE_STATE_PENDING),
+                      state_expr))) {
+                LOG_WARN("failed to build AI state assignment", K(ret),
+                         K(column_id));
+              } else {
+                assignment.expr_ = state_expr;
+              }
+            } else if (AI_IMPLICIT_COLUMN_RESULT_SPEC == ai_column_kind) {
+              ObConstRawExpr *spec_expr = NULL;
+              if (OB_FAIL(ObRawExprUtils::build_const_uint_expr(
+                      *params_.expr_factory_, ObUInt64Type,
+                      affected_ai_schema->get_spec_version(), spec_expr))) {
+                LOG_WARN("failed to build AI spec assignment", K(ret),
+                         K(column_id));
+              } else {
+                assignment.expr_ = spec_expr;
               }
             } else if (trigger_exist) {
               assignment.expr_ = col_item->expr_;
@@ -1992,7 +2176,7 @@ int ObDelUpdResolver::build_column_conv_function_with_default_expr(ObInsertTable
       } else {
         // For char type, compare and hash ignore space
         // For binary type, compare and hash not ignore '\0', so need to padding
-        // '\0' for optimizer calculating partition location. As storage do right
+        // '\0' for optimizer calculating partition targets. As storage do right
         // trim of '\0', so don't worry extra space usage.
         if (ObObjMeta::is_binary(tbl_col->get_data_type(),
                                  tbl_col->get_collation_type())) {
@@ -2158,6 +2342,11 @@ int ObDelUpdResolver::resolve_insert_columns(const ParseNode *node,
         ret = OB_ERR_UNEXPECTED;
       } else if (FALSE_IT(column_expr = static_cast<ObColumnRefRawExpr*>(ref_expr))) {
         //do nothing
+      } else if (column_expr->is_ai_column()
+                 && !(session_info_->is_inner()
+                      && session_info_->is_ai_column_internal_dml())) {
+        ret = OB_NOT_SUPPORTED;
+        LOG_USER_ERROR(OB_NOT_SUPPORTED, "directly writing an AI column");
       } else if (OB_FAIL(check_insert_column_duplicate(column_expr->get_column_id(), is_duplicate))) {
       } else if (is_duplicate) {
         ret = OB_ERR_FIELD_SPECIFIED_TWICE;
@@ -2194,7 +2383,13 @@ int ObDelUpdResolver::resolve_insert_columns(const ParseNode *node,
       for (int64_t i = 0; OB_SUCC(ret) && i < N; i++) {
         uint64_t column_id = column_items.at(i).column_id_;
         bool is_duplicate = false;
-        if (OB_FAIL(check_insert_column_duplicate(column_id, is_duplicate))) {
+        if (column_items.at(i).expr_->is_ai_column()
+            && !(session_info_->is_inner()
+                 && session_info_->is_ai_column_internal_dml())) {
+          // AI results are system-maintained and do not consume a value in an
+          // INSERT statement without an explicit target-column list.
+        } else if (OB_FAIL(check_insert_column_duplicate(column_id, is_duplicate))) {
+          LOG_WARN("check insert column duplicate failed", K(ret));
         } else if (is_duplicate) {
           ret = OB_ERR_FIELD_SPECIFIED_TWICE;
           ObCStringHelper helper;
@@ -2695,7 +2890,7 @@ int ObDelUpdResolver::generate_insert_table_info(const TableItem &table_item,
     // LOG_WARN("failed to prune columns for ddl", K(ret));
   } else {
     table_info.table_id_ = table_item.table_id_;
-    table_info.loc_table_id_ = base_table_item.table_id_;
+    table_info.target_table_ref_id_ = base_table_item.table_id_;
     table_info.ref_table_id_ = base_table_item.ref_id_;
     table_info.table_name_ = table_schema->get_table_name_str();
   }
