@@ -43,7 +43,10 @@ namespace
 {
 
 static const int64_t AI_WORKER_RECOVERY_SCAN_US = 60 * 1000 * 1000;
-static const int64_t AI_WORKER_BUSY_US = 10 * 1000;
+// Keep a bounded yield between task groups without imposing a 10 ms
+// per-group tax when an ingestion burst already has work ready.
+static const int64_t AI_WORKER_BUSY_US = 1000;
+static const int64_t AI_WORKER_ERROR_BACKOFF_US = 10 * 1000;
 static const int64_t AI_WORKER_LEASE_SECONDS = 300;
 static const int64_t AI_WORKER_MIN_THREAD_COUNT = 1;
 static const int64_t AI_WORKER_MAX_THREAD_COUNT = 64;
@@ -1062,7 +1065,7 @@ ObAiService::ObAiService()
   : share::ObThreadPool(),
     is_inited_(false),
     worker_cond_(),
-    wakeup_pending_(false)
+    wakeup_generation_(0)
 {
 }
 
@@ -1146,6 +1149,9 @@ void ObAiService::destroy()
 void ObAiService::run1()
 {
   while (!has_set_stop()) {
+    // Capture before the SQL probe. Each worker must see commits that arrive
+    // between its own probe and its wait, even if another worker wakes first.
+    const uint64_t observed_generation = get_wakeup_generation_();
     bool did_work = false;
     int64_t next_wait_us = AI_WORKER_RECOVERY_SCAN_US;
     const int ret = process_one_round_(did_work, next_wait_us);
@@ -1153,9 +1159,9 @@ void ObAiService::run1()
       LOG_WARN("AI worker round failed", K(ret));
     }
     if (did_work) {
-      ob_usleep(AI_WORKER_BUSY_US);
+      ob_usleep(OB_SUCCESS == ret ? AI_WORKER_BUSY_US : AI_WORKER_ERROR_BACKOFF_US);
     } else {
-      wait_for_work_(std::min(next_wait_us, AI_WORKER_RECOVERY_SCAN_US));
+      wait_for_work_(std::min(next_wait_us, AI_WORKER_RECOVERY_SCAN_US), observed_generation);
     }
   }
 }
@@ -1163,17 +1169,22 @@ void ObAiService::run1()
 void ObAiService::wakeup()
 {
   ObThreadCondGuard guard(worker_cond_);
-  wakeup_pending_ = true;
+  ++wakeup_generation_;
   worker_cond_.broadcast();
 }
 
-void ObAiService::wait_for_work_(const int64_t wait_us)
+uint64_t ObAiService::get_wakeup_generation_()
 {
   ObThreadCondGuard guard(worker_cond_);
-  if (!wakeup_pending_ && !has_set_stop()) {
+  return wakeup_generation_;
+}
+
+void ObAiService::wait_for_work_(const int64_t wait_us, const uint64_t observed_generation)
+{
+  ObThreadCondGuard guard(worker_cond_);
+  if (observed_generation == wakeup_generation_ && !has_set_stop()) {
     worker_cond_.wait_us(std::max<int64_t>(1, wait_us));
   }
-  wakeup_pending_ = false;
 }
 
 int ObAiService::process_one_round_(bool &did_work, int64_t &next_wait_us)

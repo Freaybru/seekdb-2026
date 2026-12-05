@@ -35,6 +35,51 @@ using namespace pl;
 namespace sql
 {
 
+namespace
+{
+
+// A direct column-to-itself assignment does not change an AI input. Do not
+// simplify casts, generated values or arbitrary expressions here.
+int classify_ai_dependency_assignment(const ObDMLStmt &stmt,
+                                      const ObIArray<ObAssignment> &assigns,
+                                      const uint64_t table_id,
+                                      const uint64_t base_column_id,
+                                      bool &assigned,
+                                      bool &changed)
+{
+  int ret = OB_SUCCESS;
+  assigned = false;
+  changed = false;
+  for (int64_t i = 0; OB_SUCC(ret) && !changed && i < assigns.count(); ++i) {
+    const ObAssignment &assignment = assigns.at(i);
+    const ObColumnRefRawExpr *target = assignment.column_expr_;
+    const ColumnItem *item = nullptr;
+    if (OB_ISNULL(target)
+        || OB_ISNULL(item = stmt.get_column_item_by_id(target->get_table_id(), target->get_column_id()))) {
+      ret = OB_ERR_UNEXPECTED;
+    } else if (target->get_table_id() == table_id && item->base_cid_ == base_column_id) {
+      assigned = true;
+      const ObRawExpr *value = assignment.expr_;
+      // UPDATE wraps its RHS in an internal conversion to the target column.
+      // It is identity for that exact source column; do not unwrap SQL casts.
+      if (OB_NOT_NULL(value) && T_FUN_COLUMN_CONV == value->get_expr_type()
+          && value->get_param_count() > 4) {
+        value = value->get_param_expr(4);
+      }
+      if (OB_ISNULL(value) || !value->is_column_ref_expr()) {
+        changed = true;
+      } else {
+        const auto *source = static_cast<const ObColumnRefRawExpr *>(value);
+        changed = source->get_table_id() != target->get_table_id()
+            || source->get_column_id() != target->get_column_id();
+      }
+    }
+  }
+  return ret;
+}
+
+} // namespace
+
 int ObTableAssignment::expand_expr(ObRawExprFactory &expr_factory,
                                    const ObIArray<ObAssignment> &assigns,
                                    ObRawExpr *&expr)
@@ -541,9 +586,10 @@ int ObDelUpdResolver::resolve_additional_assignments(ObIArray<ObTableAssignment>
         }
         for (int64_t j = 0; OB_SUCC(ret) && !ai_rowkey_assigned
                 && j < rowkey_ids.count(); ++j) {
-          if (OB_FAIL(ObResolverUtils::check_whether_assigned(
-                  stmt, assigns.at(i).assignments_, table_item->table_id_,
-                  rowkey_ids.at(j), ai_rowkey_assigned))) {
+          bool assigned = false;
+          if (OB_FAIL(classify_ai_dependency_assignment(
+                  *stmt, assigns.at(i).assignments_, table_item->table_id_,
+                  rowkey_ids.at(j), assigned, ai_rowkey_assigned))) {
             LOG_WARN("failed to check AI rowkey assignment", K(ret), K(j));
           }
         }
@@ -560,13 +606,14 @@ int ObDelUpdResolver::resolve_additional_assignments(ObIArray<ObTableAssignment>
                   && k < ai_schema->get_dependency_column_ids().count(); ++k) {
             const uint64_t dependency_id = ai_schema->get_dependency_column_ids().at(k);
             const ObColumnSchemaV2 *dependency = table_schema->get_column_schema(dependency_id);
+            bool assigned = false;
             if (OB_ISNULL(dependency)) {
               ret = OB_SCHEMA_ERROR;
-            } else if (OB_FAIL(ObResolverUtils::check_whether_assigned(
-                           stmt, assigns.at(i).assignments_, table_item->table_id_,
-                           dependency_id, affected))) {
+            } else if (OB_FAIL(classify_ai_dependency_assignment(
+                           *stmt, assigns.at(i).assignments_, table_item->table_id_,
+                           dependency_id, assigned, affected))) {
               LOG_WARN("failed to check AI dependency assignment", K(ret), K(dependency_id));
-            } else if (!affected && OB_FAIL(check_need_assignment(
+            } else if (!assigned && OB_FAIL(check_need_assignment(
                            assigns.at(i).assignments_, table_item->table_id_,
                            trigger_exist, *dependency, affected))) {
               LOG_WARN("failed to check implicit AI dependency assignment", K(ret), K(dependency_id));

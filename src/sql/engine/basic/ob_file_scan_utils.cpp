@@ -16,6 +16,7 @@
 
 #define USING_LOG_PREFIX SQL_ENG
 
+#include "share/ob_lob_access_utils.h"
 #include "sql/engine/basic/ob_file_scan_utils.h"
 #include "sql/engine/basic/ob_parquet_reader.h"
 
@@ -139,9 +140,10 @@ int open_safe_input_stream(const std::string &path,
 
 struct ParsedValue
 {
-  ParsedValue() : type_(ObFileColumnType::NULL_TYPE), text_(), int_value_(0), double_value_(0), bool_value_(false) {}
+  ParsedValue() : type_(ObFileColumnType::NULL_TYPE), text_(), json_binary_(), int_value_(0), double_value_(0), bool_value_(false) {}
   ObFileColumnType type_;
   std::string text_;
+  std::string json_binary_;
   int64_t int_value_;
   double double_value_;
   bool bool_value_;
@@ -523,7 +525,7 @@ std::string make_unique_column_name(const std::string &source_name,
   return candidate;
 }
 
-int json_node_to_value(const ObIJsonBase &node, ParsedValue &value)
+int json_node_to_value(ObIJsonBase &node, ObIAllocator &allocator, ParsedValue &value)
 {
   int ret = OB_SUCCESS;
   value = ParsedValue();
@@ -586,9 +588,20 @@ int json_node_to_value(const ObIJsonBase &node, ParsedValue &value)
       break;
     }
     case ObJsonNodeType::J_ARRAY:
-    case ObJsonNodeType::J_OBJECT:
-      ret = OB_NOT_SUPPORTED;
+    case ObJsonNodeType::J_OBJECT: {
+      ObJsonBuffer text(&allocator);
+      ObString binary;
+      if (OB_FAIL(node.get_raw_binary(binary, &allocator))) {
+        LOG_WARN("failed to encode nested JSON field", K(ret));
+      } else if (OB_FAIL(node.print(text, false))) {
+        LOG_WARN("failed to render nested JSON field", K(ret));
+      } else {
+        value.type_ = ObFileColumnType::JSON;
+        value.json_binary_.assign(binary.ptr(), binary.length());
+        value.text_.assign(text.ptr(), text.length());
+      }
       break;
+    }
     default:
       ret = OB_NOT_SUPPORTED;
       break;
@@ -624,7 +637,7 @@ int parse_json_object(const std::string &line, std::vector<ParsedJsonField> &fie
         ret = OB_ERR_UNEXPECTED;
       } else {
         field.name_.assign(key.ptr(), key.length());
-        if (OB_FAIL(json_node_to_value(*child, field.value_))) {
+        if (OB_FAIL(json_node_to_value(*child, allocator, field.value_))) {
           LOG_WARN("unsupported jsonl field value", K(ret), K(key));
         } else {
           fields.push_back(field);
@@ -667,6 +680,24 @@ int convert_value(const ParsedValue &value, const ObFileColumnType target_type, 
           }
         } else if (!parse_strict_datetime(value.text_, cell.datetime_value_)) {
           ret = OB_INVALID_DATA;
+        }
+        break;
+      }
+      case ObFileColumnType::JSON: {
+        // Expose a stable, in-row LOB datum, not bare JSON bytes. The
+        // receiving INSERT and JSON operators use the datum's LOB header.
+        ObArenaAllocator allocator("FileJsonLob");
+        ObTextStringResult lob(ObJsonType, true, &allocator);
+        ObString result;
+        if (value.json_binary_.empty()) {
+          ret = OB_INVALID_DATA;
+        } else if (OB_FAIL(lob.init(value.json_binary_.length()))) {
+          LOG_WARN("failed to allocate nested JSON datum", K(ret));
+        } else if (OB_FAIL(lob.append(value.json_binary_.data(), value.json_binary_.length()))) {
+          LOG_WARN("failed to append nested JSON datum", K(ret));
+        } else {
+          lob.get_result_buffer(result);
+          cell.string_value_.assign(result.ptr(), result.length());
         }
         break;
       }
@@ -1113,6 +1144,7 @@ const char *ObFileScanUtils::column_type_name(const ObFileColumnType type)
     case ObFileColumnType::VARCHAR: name = "VARCHAR"; break;
     case ObFileColumnType::DATE: name = "DATE"; break;
     case ObFileColumnType::DATETIME: name = "DATETIME"; break;
+    case ObFileColumnType::JSON: name = "JSON"; break;
     default: break;
   }
   return name;

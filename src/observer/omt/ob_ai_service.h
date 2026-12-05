@@ -65,10 +65,11 @@ protected:
   void run1() override;
 private:
   int process_one_round_(bool &did_work, int64_t &next_wait_us);
-  void wait_for_work_(const int64_t wait_us);
+  uint64_t get_wakeup_generation_();
+  void wait_for_work_(const int64_t wait_us, const uint64_t observed_generation);
   bool is_inited_;
   common::ObThreadCond worker_cond_;
-  bool wakeup_pending_;
+  uint64_t wakeup_generation_; // Guarded by worker_cond_.
   DISALLOW_COPY_AND_ASSIGN(ObAiService);
 };
 

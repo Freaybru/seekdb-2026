@@ -51,7 +51,8 @@ enum class ObFileColumnType : int32_t
   VARCHAR,
   DATE,
   DATETIME,
-  INVALID
+  INVALID,
+  JSON
 };
 
 struct ObFileTableColumnDef
