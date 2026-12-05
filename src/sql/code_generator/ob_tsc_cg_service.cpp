@@ -1727,19 +1727,6 @@ int ObTscCgService::generate_vec_idx_ctdef(const ObLogTableScan &op,
         vec_scan_ctdef->is_spatial_index_ = vc_info.is_spatial_index_;
         vec_scan_ctdef->is_multi_value_index_ = vc_info.is_multi_value_index_;
         cg_.phy_plan_->stat_.vec_index_exec_ctx_.cur_path_ = vc_info.adaptive_try_path_;
-        // A value-parameterized filter can move across the exact/iterative
-        // crossover. Keep this high-dimensional adaptive shape independent
-        // of other binds until it has a selectivity-aware cache key.
-        if (dim >= 64 && vc_info.is_vec_adaptive_scan() && !is_hybrid
-            && !has_tr_info && vec_scan_ctdef->extra_column_count_ == 0
-            && vec_scan_ctdef->vector_index_param_.type_ == ObVectorIndexAlgorithmType::VIAT_HNSW
-            && OB_NOT_NULL(op.get_plan())) {
-          const OptTableMeta *table_meta =
-              op.get_plan()->get_basic_table_metas().get_table_meta_by_table_id(op.get_table_id());
-          if (OB_NOT_NULL(table_meta) && table_meta->use_opt_stat() && !table_meta->is_opt_stat_expired()) {
-            cg_.phy_plan_->get_phy_plan_hint().plan_cache_policy_ = OB_USE_PLAN_CACHE_NONE;
-          }
-        }
       }
     }
 

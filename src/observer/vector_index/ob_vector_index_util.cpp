@@ -6050,16 +6050,6 @@ int ObVectorIndexUtil::set_vector_index_param(const ObTableSchema *&vec_index_sc
   if (OB_FAIL(vec_extra_info.set_vec_param_info(vec_index_schema))) {
   } else {
     vec_extra_info.set_selectivity(selectivity);
-    if (vec_extra_info.get_vec_idx_type() == ObVecIndexType::VEC_INDEX_ADAPTIVE_SCAN
-        && vec_extra_info.vector_index_param_.type_ == ObVectorIndexAlgorithmType::VIAT_HNSW
-        && !vec_extra_info.is_hybrid_index() && vec_extra_info.vector_index_param_.dim_ == 0) {
-      int64_t index_dimension = 0;
-      // Index option parsing intentionally leaves dimension unknown; read the
-      // vector column schema, not the query literal. If unknown, keep old routing.
-      if (OB_SUCCESS == get_vector_index_column_dim(*vec_index_schema, index_dimension)) {
-        vec_extra_info.vector_index_param_.dim_ = index_dimension;
-      }
-    }
     // for optimize, distance expr just for order by needn't calculate
     // using vsag calc result is ok
     if (OB_ISNULL(vector_expr)) {
@@ -6089,20 +6079,7 @@ int ObVectorIndexUtil::set_adaptive_try_path(ObVecIdxExtraInfo& vc_info, const b
       }
     }
   } else if (vc_info.adaptive_try_path_ == ObVecIdxAdaTryPath::VEC_PATH_UNCHOSEN) {
-    // A broad dense HNSW predicate can make the fixed small-input cutoff
-    // more expensive than searching the graph first, especially for wide vectors.
-    // Keep selective, low-dimensional, quantized and explicitly hinted scans unchanged.
-    constexpr double BROAD_FILTER_MIN_SELECTIVITY = 0.25;
-    constexpr double BROAD_FILTER_MIN_CANDIDATES = 4096;
-    constexpr uint64_t BROAD_FILTER_MIN_DIMENSION = 64;
-    if (is_primary_idx
-        && vc_info.vector_index_param_.type_ == ObVectorIndexAlgorithmType::VIAT_HNSW
-        && !vc_info.is_hybrid_index() && !vc_info.with_extra_info_
-        && vc_info.vector_index_param_.dim_ >= BROAD_FILTER_MIN_DIMENSION
-        && vc_info.selectivity_ >= BROAD_FILTER_MIN_SELECTIVITY
-        && output_row_count >= BROAD_FILTER_MIN_CANDIDATES) {
-      vc_info.adaptive_try_path_ = ObVecIdxAdaTryPath::VEC_INDEX_ITERATIVE_FILTER;
-    } else if (output_row_count <= ObVecIdxExtraInfo::MAX_HNSW_BRUTE_FORCE_SIZE) {
+    if (output_row_count <= ObVecIdxExtraInfo::MAX_HNSW_BRUTE_FORCE_SIZE) {
       vc_info.adaptive_try_path_ = ObVecIdxAdaTryPath::VEC_INDEX_PRE_FILTER;
     } else if (is_primary_idx) {
       vc_info.adaptive_try_path_ = (output_row_count < ObVecIdxExtraInfo::MAX_HNSW_PRE_ROW_CNT_WITH_ROWKEY

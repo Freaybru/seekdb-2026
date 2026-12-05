@@ -1255,28 +1255,6 @@ int ObOptEstCostModel::cost_index_back(const ObCostTableScanInfo &est_cost_info,
   return ret;
 }
 
-namespace
-{
-double estimate_merged_fts_docs(const ObCostTableScanInfo &cost_info, double postings)
-{
-  const ObTableMetaInfo *table = cost_info.table_meta_info_;
-  if (OB_ISNULL(table) || table->table_row_count_ <= 0 || postings <= 0) {
-    return postings;
-  }
-  const double rows = static_cast<double>(table->table_row_count_);
-  const double ranges = static_cast<double>(cost_info.total_range_cnt_);
-  if (ranges <= 1 || postings >= rows * ranges) {
-    return std::min(postings, rows);
-  }
-  // Each token range contributes at most one posting per document. In the
-  // absence of overlap statistics, estimate the union of equally frequent
-  // token ranges instead of treating every posting as a separate base row.
-  const double mean_hit = postings / (rows * ranges);
-  const double expected = rows * -std::expm1(ranges * std::log1p(-mean_hit));
-  return std::min(postings, expected);
-}
-}
-
 int ObOptEstCostModel::cost_row_store_index_scan(const ObCostTableScanInfo &est_cost_info,
                                                 double row_count,
                                                 double &index_scan_cost) 
@@ -1310,7 +1288,6 @@ int ObOptEstCostModel::cost_row_store_index_scan(const ObCostTableScanInfo &est_
     // 1. Scan inv_index twice with [token, token] as range to calculate an aggregate function;
     // 2. Full table scan doc_id_rowkey_index, calculate an aggregate function;
     // 3. Use the filtered doc_id to do a back-table lookup on doc_id_rowkey_index
-    const double doc_count = estimate_merged_fts_docs(est_cost_info, row_count);
     double inv_index_range_scan_cost = 0;
     double doc_id_full_scan_cost = 0;
     double doc_id_index_back_cost = 0;
@@ -1324,7 +1301,7 @@ int ObOptEstCostModel::cost_row_store_index_scan(const ObCostTableScanInfo &est_
                                        doc_id_full_scan_cost))) {
     } else if (OB_FAIL(cost_range_get(est_cost_info,
                                       true,
-                                      doc_count,
+                                      row_count,
                                       doc_id_index_back_cost))) {
     }
     double aggregation_cost = (row_count + row_count) * cost_params_.get_per_aggr_func_cost(sys_stat_);
@@ -1347,23 +1324,7 @@ int ObOptEstCostModel::cost_row_store_index_back(const ObCostTableScanInfo &est_
   if (est_cost_info.table_filters_.empty() && limit_count >= 0.0) {
     index_back_row_count = std::min(index_back_row_count, limit_count);
   }
-  if (est_cost_info.index_meta_info_.is_fulltext_index_
-      && !est_cost_info.index_meta_info_.is_global_index_
-      && !est_cost_info.is_rescan_
-      && OB_NOT_NULL(est_cost_info.table_meta_info_)
-      && est_cost_info.table_meta_info_->table_row_count_ > 0) {
-    // The fulltext merge emits document IDs, not individual postings.
-    // Local text retrieval feeds its lookup in batches: retain random
-    // micro-block/fetch costs, but price tuple projection in batch mode.
-    const double docs = estimate_merged_fts_docs(est_cost_info, index_back_row_count);
-    double lookup_io = 0.0;
-    double lookup_cpu = 0.0;
-    if (OB_FAIL(range_get_io_cost(est_cost_info, false, docs, lookup_io))) {
-    } else if (OB_FAIL(range_scan_cpu_cost(est_cost_info, false, docs, false, lookup_cpu))) {
-    } else {
-      index_back_cost = lookup_io + lookup_cpu + cost_params_.get_fetch_row_rnd_cost(sys_stat_) * docs;
-    }
-  } else if (OB_FAIL(cost_range_get(est_cost_info,
+  if (OB_FAIL(cost_range_get(est_cost_info,
                              false,
                              index_back_row_count,
                              index_back_cost))) {
